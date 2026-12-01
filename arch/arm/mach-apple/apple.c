@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple 32-bit S5L SoC support (S5L8940X / S5L8942X, "A5").
+ * Apple 32-bit S5L SoC support (S5L8940X / S5L8942X, "A5"; S5L8955X, "A6X").
  */
 
 #include <linux/init.h>
@@ -28,6 +28,13 @@ void __init apple_s5l_pmu_clkevt_init(unsigned long cpu_hz);
 static void __init apple_s5l_reserve(void)
 {
 	phys_addr_t phys = P105_FB_PHYS & ~(SZ_1M - 1);
+
+	/*
+	 * The A6X's scanout is elsewhere in its 1 GiB: m1n1 reserves it through
+	 * the framebuffer's memory-region, and this range is ordinary RAM there.
+	 */
+	if (of_machine_is_compatible("apple,s5l8955x"))
+		return;
 
 	memblock_remove(phys, P105_FB_PHYS - phys);
 }
@@ -118,9 +125,20 @@ static void __init apple_s5l_init_time(void)
 	apple_s5l_pmu_clkevt_init(cpu_hz);
 }
 
+/*
+ * The A6X (S5L8955X) is of the A6 family (its ADT names s5l8950x, never the
+ * A5's s5l8940x) and has Apple Swift cores, not Cortex-A9: no PL310, SCU, TWD
+ * or global timer.  What this machine does should still fit it: the A9 errata
+ * step checks the part number, the L2 and CIF steps need a pl310 node, and
+ * the PMU tick a pmu-timer node, none of which its device trees have; the
+ * watchdog counter is the same wdt-version 1 block, and the AIC the same
+ * "aic,1".  Not yet seen on a device: that the AIC's timer registers and the
+ * cycle counter (init_time) behave on Swift as on the A9.
+ */
 static const char * const apple_s5l_dt_compat[] __initconst = {
 	"apple,s5l8940x",
 	"apple,s5l8942x",
+	"apple,s5l8955x",
 	NULL
 };
 
