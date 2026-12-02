@@ -37,6 +37,7 @@
 #define pr_fmt(fmt) "apple-wdt: " fmt
 
 #include <linux/clocksource.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -47,7 +48,9 @@
 #include <linux/of_address.h>
 #include <linux/printk.h>
 #include <linux/reboot.h>
+#include <linux/seq_file.h>
 #include <linux/sched_clock.h>
+#include <linux/watchdog.h>
 
 #include <asm/delay.h>
 #include <linux/processor.h>
@@ -56,6 +59,7 @@
 #define WDT_BITE_TIME		0x04
 #define WDT_CTRL		0x0c
 #define WDT_CTRL_RESET_EN	BIT(2)
+#define WDT_CTRL_ENABLE		BIT(3)
 #define APPLE_WDT_REF_HZ	24000000UL
 
 static inline u32 apple_pmccntr(void)
@@ -110,6 +114,59 @@ static struct delay_timer apple_wdt_delay = {
 	.freq			= APPLE_WDT_REF_HZ,
 };
 
+/*
+ * The A6 family's watchdog counter runs only while WDT_CTRL_ENABLE is set,
+ * and its bite needs ENABLE with RESET_EN.  The A6X (S5L8955X) is of that
+ * family -- its ADT pmgr names "pmgr,s5l8950x" after its own -- and has the
+ * same wdt-version 1 block, so it gets the A6's handling too.
+ */
+static bool apple_wdt_counter_gated(void)
+{
+	return of_machine_is_compatible("apple,s5l8950x") ||
+	       of_machine_is_compatible("apple,s5l8955x");
+}
+
+/*
+ * Map the watchdog's 24 MHz counter (once). The A5 does this from the CPU
+ * calibration; the A6 has no cycle counter to calibrate, so its clocksource
+ * init maps it here directly.
+ */
+static bool __init apple_wdt_map(void)
+{
+	struct device_node *np;
+
+	if (wdt_base)
+		return true;
+	np = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-wdt-timer");
+	if (!np) {
+		pr_err("no wdt node\n");
+		return false;
+	}
+
+	wdt_base = of_iomap(np, 0);
+	of_node_put(np);
+	if (!wdt_base) {
+		pr_err("cannot map wdt counter\n");
+		return false;
+	}
+
+	/*
+	 * On S5L8950X (A6), WDT_CUR_TIME only ticks while WDT_CTRL_ENABLE (bit 3)
+	 * is set. If the bootloader left CTRL=0 (no watchdog armed), enable the
+	 * counter without RESET_EN so calibration and the clocksource tick; if
+	 * a boot watchdog is already armed (0xc), leave it intact.
+	 */
+	if (apple_wdt_counter_gated()) {
+		u32 ctrl = readl_relaxed(wdt_base + WDT_CTRL);
+
+		if (!(ctrl & WDT_CTRL_ENABLE)) {
+			writel(ctrl | WDT_CTRL_ENABLE, wdt_base + WDT_CTRL);
+			(void)readl(wdt_base + WDT_CTRL);
+		}
+	}
+	return true;
+}
+
 /**
  * apple_s5l_wdt_clocksource_init - wall time that survives idle
  *
@@ -119,7 +176,7 @@ static struct delay_timer apple_wdt_delay = {
  */
 void __init apple_s5l_wdt_clocksource_init(void)
 {
-	if (!wdt_base) {
+	if (!apple_wdt_map()) {
 		pr_err("CS: counter not mapped, wall time stays on PMCCNTR (wrong in idle)\n");
 		return;
 	}
@@ -138,28 +195,22 @@ void __init apple_s5l_wdt_clocksource_init(void)
  */
 unsigned long __init apple_s5l_calibrate_cpu_hz(void)
 {
-	struct device_node *np;
 	u32 w0, w1, c0, c1, wd, cd;
 	u64 hz;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-wdt-timer");
-	if (!np) {
-		pr_err("CALIB: no wdt node; CPU rate stays a guess\n");
+	if (!apple_wdt_map())
 		return 0;
-	}
-
-	wdt_base = of_iomap(np, 0);
-	of_node_put(np);
-	if (!wdt_base) {
-		pr_err("CALIB: cannot map wdt counter\n");
-		return 0;
-	}
 
 	/* ~50 ms of reference ticks is plenty and costs nothing at boot. */
 	w0 = readl_relaxed(wdt_base + WDT_CUR_TIME);
 	c0 = apple_pmccntr();
-	while ((u32)(readl_relaxed(wdt_base + WDT_CUR_TIME) - w0) < APPLE_WDT_REF_HZ / 20)
-		cpu_relax();
+	{
+		u32 guard = 0;
+
+		while ((u32)(readl_relaxed(wdt_base + WDT_CUR_TIME) - w0) < APPLE_WDT_REF_HZ / 20 &&
+		       ++guard < 50000000U)
+			cpu_relax();
+	}
 	w1 = readl_relaxed(wdt_base + WDT_CUR_TIME);
 	c1 = apple_pmccntr();
 	/* deliberately not unmapped: the clocksource lives on this counter */
@@ -191,11 +242,24 @@ unsigned long __init apple_s5l_calibrate_cpu_hz(void)
  */
 static int apple_wdt_restart(struct sys_off_data *data)
 {
-	u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	if (apple_wdt_counter_gated()) {
+		/*
+		 * S5L8950X (A6) requires both WDT_CTRL_ENABLE and WDT_CTRL_RESET_EN
+		 * (0xc), following iBEC's wdt_enable() sequence.
+		 */
+		writel(0, wdt_base + WDT_CTRL);
+		writel(APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
+		writel(0x80000000U, wdt_base + WDT_CUR_TIME);
+		writel(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+		writel(0, wdt_base + WDT_CUR_TIME);
+		(void)readl(wdt_base + WDT_CTRL);
+	} else {
+		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
 
-	writel_relaxed(now + APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
-	writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
-	(void)readl(wdt_base + WDT_CTRL);
+		writel_relaxed(now + APPLE_WDT_REF_HZ / 1000, wdt_base + WDT_BITE_TIME);
+		writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+		(void)readl(wdt_base + WDT_CTRL);
+	}
 	mdelay(500);
 	pr_emerg("the watchdog did not reset the machine\n");
 	return NOTIFY_DONE;
@@ -210,14 +274,28 @@ static int apple_wdt_restart(struct sys_off_data *data)
  */
 static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
-	if (action == SYS_RESTART) {
+	if (action == SYS_RESTART || action == SYS_POWER_OFF || action == SYS_HALT) {
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+		u32 ctrl = apple_wdt_counter_gated() ?
+			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
 
 		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
-		writel(WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
-		pr_info("restart: the watchdog will reset the machine in 10 s at the latest\n");
+		writel(ctrl, wdt_base + WDT_CTRL);
+		pr_info("%s: the watchdog will reset the machine in 10 s at the latest\n",
+			action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power off" : "halt");
 	}
 	return NOTIFY_DONE;
+}
+
+/*
+ * Power off: this board has no way to cut its own power, and a phone booted
+ * from iOS that "powers off" belongs back in iOS. So a power off is the
+ * restart, at once -- at a low priority, so a real power-off driver wins.
+ */
+static int apple_wdt_power_off(struct sys_off_data *data)
+{
+	pr_emerg("power off: no power-off control here; restarting through the watchdog\n");
+	return apple_wdt_restart(data);
 }
 
 static struct notifier_block apple_wdt_reboot_nb = {
@@ -238,6 +316,134 @@ static int __init apple_wdt_restart_init(void)
 		pr_err("no restart handler: %ld\n", PTR_ERR(h));
 	else
 		pr_info("restart through the watchdog's bite\n");
+	h = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_LOW,
+				     apple_wdt_power_off, NULL);
+	if (IS_ERR(h))
+		pr_err("no power-off handler: %ld\n", PTR_ERR(h));
 	return 0;
 }
 device_initcall(apple_wdt_restart_init);
+
+/*
+ * The watchdog as a watchdog: /dev/watchdog for systemd (RuntimeWatchdogSec=)
+ * and the kernel's own pinger until userspace opens it, so a healthy system
+ * runs for ever and a hung one is reset -- into iOS, on a phone started from
+ * it -- within the timeout, with no button pressed.
+ *
+ * A ping moves the bite forward: BITE_TIME = CUR_TIME + timeout.  CUR_TIME is
+ * never written: it is the clocksource.  The comparator fires when the counter
+ * reaches BITE_TIME, not while it is above it (iBoot enables RESET_EN with
+ * CUR_TIME at 0x80000000 and a small BITE_TIME, and nothing resets), so a bite
+ * past the 32-bit wrap (about every 179 s) is simply where the counter gets to
+ * after wrapping; the reboot notifier above relies on the same.  Timeouts stop
+ * at 178 s, one turn of the counter.
+ *
+ * It is started at boot whatever the boot loader left (m1n1 hands over with a
+ * window armed), and it has no way out: a poweroff or halt, which this
+ * hardware cannot do, ends in the bite too.  apple_wdt_timeout=0 on the
+ * command line leaves the watchdog as the boot loader left it, for debugging.
+ */
+static unsigned int apple_wdt_timeout = 60;
+core_param(apple_wdt_timeout, apple_wdt_timeout, uint, 0444);
+
+static u32 apple_wdt_ctrl_on(void)
+{
+	/* the A6 family's counter only runs with ENABLE (see apple_wdt_map()) */
+	return apple_wdt_counter_gated() ? WDT_CTRL_ENABLE : 0;
+}
+
+static int apple_wdt_ping(struct watchdog_device *wdd)
+{
+	u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	u32 bite = now + wdd->timeout * APPLE_WDT_REF_HZ;
+
+	writel(bite, wdt_base + WDT_BITE_TIME);
+	/* the bite lies past the counter's wrap: said once per turn or so */
+	if (bite < now)
+		pr_info("watchdog: ping across the wrap: CUR %#010x BITE %#010x\n", now, bite);
+	return 0;
+}
+
+/* debugfs apple-wdt/state: the counter, the bite and CTRL, for the flights */
+static int apple_wdt_state_show(struct seq_file *s, void *unused)
+{
+	seq_printf(s, "cur %#010x bite %#010x ctrl %#x\n", readl_relaxed(wdt_base + WDT_CUR_TIME),
+		   readl_relaxed(wdt_base + WDT_BITE_TIME), readl_relaxed(wdt_base + WDT_CTRL));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(apple_wdt_state);
+
+static int apple_wdt_start(struct watchdog_device *wdd)
+{
+	apple_wdt_ping(wdd);
+	writel(apple_wdt_ctrl_on() | WDT_CTRL_RESET_EN, wdt_base + WDT_CTRL);
+	(void)readl(wdt_base + WDT_CTRL);
+	return 0;
+}
+
+static int apple_wdt_stop(struct watchdog_device *wdd)
+{
+	writel(apple_wdt_ctrl_on(), wdt_base + WDT_CTRL);
+	(void)readl(wdt_base + WDT_CTRL);
+	return 0;
+}
+
+static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
+{
+	wdd->timeout = timeout;
+	return apple_wdt_ping(wdd);
+}
+
+static const struct watchdog_ops apple_wdt_ops = {
+	.owner		= THIS_MODULE,
+	.start		= apple_wdt_start,
+	.stop		= apple_wdt_stop,
+	.ping		= apple_wdt_ping,
+	.set_timeout	= apple_wdt_set_timeout,
+};
+
+static const struct watchdog_info apple_wdt_info = {
+	.identity	= "Apple S5L wdt-version 1",
+	.options	= WDIOF_SETTIMEOUT | WDIOF_KEEPALIVEPING | WDIOF_MAGICCLOSE,
+};
+
+static struct watchdog_device apple_wdt_wdd = {
+	.info		= &apple_wdt_info,
+	.ops		= &apple_wdt_ops,
+	.min_timeout	= 1,
+	.max_timeout	= U32_MAX / APPLE_WDT_REF_HZ,	/* 178 s */
+};
+
+static int __init apple_wdt_watchdog_init(void)
+{
+	u32 ctrl;
+	int ret;
+
+	if (!wdt_base)
+		return 0;
+	ctrl = readl_relaxed(wdt_base + WDT_CTRL);
+	if (!apple_wdt_timeout) {
+		pr_info("watchdog: left as the boot loader left it (CTRL %#x)\n", ctrl);
+		return 0;
+	}
+	apple_wdt_wdd.timeout = clamp(apple_wdt_timeout, apple_wdt_wdd.min_timeout,
+				      apple_wdt_wdd.max_timeout);
+	watchdog_set_nowayout(&apple_wdt_wdd, true);
+	/* No watchdog_stop_on_reboot(): a halt or poweroff must still end in the
+	 * bite, and a restart keeps the 10 s net the reboot notifier arms. */
+	apple_wdt_start(&apple_wdt_wdd);
+	set_bit(WDOG_HW_RUNNING, &apple_wdt_wdd.status);
+	ret = watchdog_register_device(&apple_wdt_wdd);
+	if (ret) {
+		/* nobody would pet it: back to what the boot loader left */
+		writel(ctrl, wdt_base + WDT_CTRL);
+		pr_err("watchdog: not registered (%d); CTRL back to %#x\n", ret, ctrl);
+		return 0;
+	}
+	pr_info("watchdog: armed, %u s, petted by the kernel until userspace opens /dev/watchdog (boot CTRL %#x)\n",
+		apple_wdt_wdd.timeout, ctrl);
+	debugfs_create_file("state", 0444, debugfs_create_dir("apple-wdt", NULL), NULL,
+			    &apple_wdt_state_fops);
+	return 0;
+}
+device_initcall(apple_wdt_watchdog_init);
