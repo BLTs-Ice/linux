@@ -6,6 +6,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -35,7 +36,12 @@
 #define OPHY_UOTGTUNE1			0x40
 #define OPHY_UOTGTUNE2			0x44
 #define OPHY_UOTGTUNE1_DEVICE		0x549
+#define OPHY_UOTGTUNE1_S5L8950X_DEVICE	0x749
 #define OPHY_UOTGTUNE2_DEVICE		0x2ff3
+/* PHY version 4 (S5L8950X): ADT otgphyctrl hsic-tuning-val, written to +0x5c
+ * by AppleS5L8930XUSBPhy (14G61). */
+#define OPHY_HSICTUNE			0x5c
+#define OPHY_HSICTUNE_S5L8950X		0xa30a3a3
 
 #define PMGR_BASE		0x3F100000
 #define PMGR_GATE_ON		0xF
@@ -111,10 +117,54 @@
 
 struct s5l_usbphy_soc_data {
 	bool cold_init;
+	u32 pmgr_uperf;
+	u32 pmgr_usb_otg;
+	u32 pmgr_usbreg;
+	u32 pmgr_usb_ehci;
+	u32 pmgr_usb_ohci0;
+	u32 uotgtune1_device;
+	u32 hsic_tuning;	/* OPHY_HSICTUNE, when non-zero */
+};
+
+static const struct s5l_usbphy_soc_data s5l8940x_usbphy_data = {
+	.cold_init = false,
+	.pmgr_uperf = PMGR_UPERF,
+	.pmgr_usb_otg = PMGR_USB_OTG,
+	.pmgr_usbreg = PMGR_USBREG,
+	.pmgr_usb_ehci = PMGR_USB_EHCI,
+	.pmgr_usb_ohci0 = PMGR_USB_OHCI0,
+	.uotgtune1_device = OPHY_UOTGTUNE1_DEVICE,
 };
 
 static const struct s5l_usbphy_soc_data s5l8942x_usbphy_data = {
 	.cold_init = true,
+	.pmgr_uperf = PMGR_UPERF,
+	.pmgr_usb_otg = PMGR_USB_OTG,
+	.pmgr_usbreg = PMGR_USBREG,
+	.pmgr_usb_ehci = PMGR_USB_EHCI,
+	.pmgr_usb_ohci0 = PMGR_USB_OHCI0,
+	.uotgtune1_device = OPHY_UOTGTUNE1_DEVICE,
+};
+
+/*
+ * S5L8950X (Apple A6): verified from iPhone5,2 iOS 8.4.1 ADT device-clocks
+ * (81 entries x 44 bytes) and iBEC USB init:
+ *   UPERF    id 0x04, idx 0x21 -> PMGR + 0x1084
+ *   USB-OTG  id 0x35, idx 0x22 -> PMGR + 0x1088
+ *   USB-EHCI id 0x36, idx 0x23 -> PMGR + 0x108c
+ *   OHCI0    id 0x37, idx 0x25 -> PMGR + 0x1094
+ *   USBREG   id 0x06, idx 0x27 -> PMGR + 0x109c
+ *   OPHY_UOTGTUNE1 = 0x749, OPHY_UOTGTUNE2 = 0x2ff3.
+ */
+static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
+	.cold_init = true,
+	.pmgr_uperf = 0x1084,
+	.pmgr_usb_otg = 0x1088,
+	.pmgr_usbreg = 0x109c,
+	.pmgr_usb_ehci = 0x108c,
+	.pmgr_usb_ohci0 = 0x1094,
+	.uotgtune1_device = OPHY_UOTGTUNE1_S5L8950X_DEVICE,
+	.hsic_tuning = OPHY_HSICTUNE_S5L8950X,
 };
 
 struct s5l_usbphy {
@@ -127,6 +177,7 @@ struct s5l_usbphy {
 	bool lpo_supply_on;
 	struct device *dev;
 	struct clk *refclk;
+	struct clk_bulk_data gates[3];	/* uperf, otg, usbreg; optional */
 	const struct s5l_usbphy_soc_data *data;
 	struct mutex lock;
 	unsigned int init_users;
@@ -151,6 +202,44 @@ static int s5l_pmgr_on(struct s5l_usbphy *p, u32 off)
 	return -ETIMEDOUT;
 }
 
+/*
+ * The OTG side's PMGR gates, when the tree names them as clocks (S5L8950X:
+ * UPERF, USB-OTG and USBREG, ADT ids 0x04, 0x35 and 0x06): switched on at
+ * probe in the order native firmware uses, and held from then on.  The
+ * gadget is the console and the network, so they are never switched off,
+ * not on a failed probe and not on unbind; the enable count also keeps
+ * clk_disable_unused away from them.  s5l_usbphy_init() still checks the
+ * same registers directly, which is all a tree without these clocks gets.
+ */
+static const char * const s5l_usbphy_gate_names[] = { "uperf", "otg", "usbreg" };
+
+static int s5l_usbphy_hold_gates(struct s5l_usbphy *p)
+{
+	int i, n = ARRAY_SIZE(s5l_usbphy_gate_names), ret;
+	bool any = false;
+
+	BUILD_BUG_ON(ARRAY_SIZE(s5l_usbphy_gate_names) != ARRAY_SIZE(p->gates));
+	for (i = 0; i < n; i++)
+		p->gates[i].id = s5l_usbphy_gate_names[i];
+	ret = devm_clk_bulk_get_optional(p->dev, n, p->gates);
+	if (ret)
+		return dev_err_probe(p->dev, ret, "PMGR gates\n");
+	for (i = 0; i < n; i++)
+		any |= !!p->gates[i].clk;
+	if (!any)
+		return 0;
+
+	for (i = 0; i < n; i++)
+		if (p->gates[i].clk)
+			dev_dbg(p->dev, "PMGR gate %s was %s\n",
+				__clk_get_name(p->gates[i].clk),
+				__clk_is_enabled(p->gates[i].clk) ? "on" : "off");
+	ret = clk_bulk_prepare_enable(n, p->gates);
+	if (ret)
+		return dev_err_probe(p->dev, ret, "enabling the PMGR gates\n");
+	return 0;
+}
+
 static int s5l_usbphy_clk_sel(unsigned long rate)
 {
 	switch (rate) {
@@ -173,7 +262,7 @@ static bool s5l_usbphy_is_ready(struct s5l_usbphy *p)
 	       (readl(p->base + OPHYCLK) & OPHYCLK_CLKSEL_MASK) == clksel &&
 	       readl(p->base + OPHYPWR) == OPHYPWR_ACTIVE &&
 	       !(readl(p->base + ORSTCON) & ORSTCON_PHYSWRESET) &&
-	       readl(p->base + OPHY_UOTGTUNE1) == OPHY_UOTGTUNE1_DEVICE &&
+	       readl(p->base + OPHY_UOTGTUNE1) == p->data->uotgtune1_device &&
 	       readl(p->base + OPHY_UOTGTUNE2) == OPHY_UOTGTUNE2_DEVICE &&
 	       readl(p->base + OPHYUNK4) == OPHYUNK4_START;
 }
@@ -192,14 +281,21 @@ static int s5l_usbphy_cold_init(struct s5l_usbphy *p)
 	writel(OPHYUNK4_START, p->base + OPHYUNK4);
 	writel(OPHYPWR_ACTIVE, p->base + OPHYPWR);
 	writel(OPHYUNK1_START, p->base + OPHYUNK1);
-	writel(OPHY_UOTGTUNE1_DEVICE, p->base + OPHY_UOTGTUNE1);
+	writel(p->data->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
 	writel(OPHY_UOTGTUNE2_DEVICE, p->base + OPHY_UOTGTUNE2);
+	if (p->data->hsic_tuning)
+		writel(p->data->hsic_tuning, p->base + OPHY_HSICTUNE);
 	udelay(10);
 
 	v = readl(p->base + OPHYCLK);
 	writel((v & ~OPHYCLK_CLKSEL_MASK) | clksel, p->base + OPHYCLK);
-	if ((readl(p->base + OPHYCLK) & OPHYCLK_CLKSEL_MASK) != clksel) {
-		dev_err(p->dev, "PHY reference clock selection did not latch\n");
+	v = readl(p->base + OPHYCLK);
+	if ((v & OPHYCLK_CLKSEL_MASK) != clksel) {
+		dev_err(p->dev, "PHY reference clock selection did not latch: OPHYCLK 0x%08x OPHYPWR 0x%08x PMGR uperf 0x%08x otg 0x%08x usbreg 0x%08x\n",
+			v, readl(p->base + OPHYPWR),
+			readl(p->pmgr + p->data->pmgr_uperf),
+			readl(p->pmgr + p->data->pmgr_usb_otg),
+			readl(p->pmgr + p->data->pmgr_usbreg));
 		return -EIO;
 	}
 
@@ -218,37 +314,39 @@ static int s5l_usbphy_init(struct phy *phy)
 		goto out;
 	}
 
-	if (p->data && p->data->cold_init) {
+	if (p->data->cold_init) {
 		ret = clk_prepare_enable(p->refclk);
 		if (ret)
 			goto out;
 	}
 
 	/* Native firmware enables these parents in this order. */
-	if ((readl(p->pmgr + PMGR_UPERF) & 0xff) != 0xff ||
-	    (readl(p->pmgr + PMGR_USB_OTG) & 0xff) != 0xff ||
-	    (readl(p->pmgr + PMGR_USBREG) & 0xff) != 0xff)
+	if ((readl(p->pmgr + p->data->pmgr_uperf) & 0xff) != 0xff ||
+	    (readl(p->pmgr + p->data->pmgr_usb_otg) & 0xff) != 0xff ||
+	    (readl(p->pmgr + p->data->pmgr_usbreg) & 0xff) != 0xff)
 		usleep_range(10000, 11000);
 
 	/* The legacy compatibles also name the A5X, whose power-state registers
 	 * are elsewhere: for them a parent that does not answer is not fatal. */
-	ret = s5l_pmgr_on(p, PMGR_UPERF);
-	if (ret && p->data && p->data->cold_init)
+	ret = s5l_pmgr_on(p, p->data->pmgr_uperf);
+	if (ret && p->data->cold_init)
 		goto disable_clock;
-	ret = s5l_pmgr_on(p, PMGR_USB_OTG);
+	ret = s5l_pmgr_on(p, p->data->pmgr_usb_otg);
 	if (ret)
 		goto disable_clock;
-	ret = s5l_pmgr_on(p, PMGR_USBREG);
-	if (ret && p->data && p->data->cold_init)
+	ret = s5l_pmgr_on(p, p->data->pmgr_usbreg);
+	if (ret && p->data->cold_init)
 		goto disable_clock;
 	ret = 0;
 	udelay(100);
 
-	if (p->data && p->data->cold_init) {
+	if (p->data->cold_init) {
 		if (!s5l_usbphy_is_ready(p)) {
 			ret = s5l_usbphy_cold_init(p);
 			if (ret)
 				goto disable_clock;
+		} else if (p->data->hsic_tuning) {
+			writel(p->data->hsic_tuning, p->base + OPHY_HSICTUNE);
 		}
 	} else if (readl(p->base + OPHYPWR) != OPHYPWR_ACTIVE) {
 		/* Legacy compatibles keep the tuning firmware leaves, unless
@@ -259,7 +357,7 @@ static int s5l_usbphy_init(struct phy *phy)
 		writel(0xc, p->base + 0x14);
 		writel(OPHYUNK1_START | OPHYUNK1_OTG_ENABLE, p->base + OPHYUNK1);
 		writel(0xc00, p->base + 0x20);
-		writel(OPHY_UOTGTUNE1_DEVICE, p->base + OPHY_UOTGTUNE1);
+		writel(p->data->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
 		writel(OPHY_UOTGTUNE2_DEVICE, p->base + OPHY_UOTGTUNE2);
 		writel(OPHYUNK4_START, p->base + OPHYUNK4);
 		writel(OPHYPWR_ACTIVE, p->base + OPHYPWR);
@@ -279,7 +377,7 @@ static int s5l_usbphy_init(struct phy *phy)
 		dev_err(p->dev, "PHY reset did not clear: 0x%08x\n", v);
 		goto disable_clock;
 	}
-	if (p->data && p->data->cold_init && !s5l_usbphy_is_ready(p)) {
+	if (p->data->cold_init && !s5l_usbphy_is_ready(p)) {
 		dev_err(p->dev, "PHY power or tuning did not latch\n");
 		ret = -EIO;
 		goto disable_clock;
@@ -288,7 +386,7 @@ static int s5l_usbphy_init(struct phy *phy)
 	goto out;
 
 disable_clock:
-	if (p->data && p->data->cold_init)
+	if (p->data->cold_init)
 		clk_disable_unprepare(p->refclk);
 out:
 	mutex_unlock(&p->lock);
@@ -406,18 +504,19 @@ static int s5l_hostphy_power_on(struct phy *phy)
 		msleep(10);
 	}
 
-	ret = s5l_pmgr_on(p, PMGR_USB_EHCI);
+	ret = s5l_pmgr_on(p, p->data->pmgr_usb_ehci);
 	if (ret)
 		goto err_disable_hsic;
-	ret = s5l_pmgr_on(p, PMGR_USB_OHCI0);
+	ret = s5l_pmgr_on(p, p->data->pmgr_usb_ohci0);
 	if (ret)
 		goto err_disable_hsic;
 	if (p->usbcplx)
 		writel(readl(p->usbcplx) | USBCPLX_HSIC_EN, p->usbcplx);
 
-	dev_dbg(p->dev, "host PHY on: EHCI(89)=0x%08x OHCI0(90)=0x%08x usb-complex=0x%08x\n",
-		 readl(p->pmgr + PMGR_USB_EHCI), readl(p->pmgr + PMGR_USB_OHCI0),
-		 p->usbcplx ? readl(p->usbcplx) : 0);
+	dev_dbg(p->dev, "host PHY on: EHCI=0x%08x OHCI0=0x%08x usb-complex=0x%08x\n",
+		readl(p->pmgr + p->data->pmgr_usb_ehci),
+		readl(p->pmgr + p->data->pmgr_usb_ohci0),
+		p->usbcplx ? readl(p->usbcplx) : 0);
 	return 0;
 
 err_disable_hsic:
@@ -610,6 +709,7 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 	struct s5l_usbphy *p;
 	struct phy *phy;
 	struct phy_provider *provider;
+	int ret;
 
 	if (of_device_is_compatible(pdev->dev.of_node, "apple,s5l8945x-usb1-phy"))
 		return s5l_usb1phy_probe(pdev);
@@ -620,8 +720,10 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 
 	p->dev = &pdev->dev;
 	p->data = device_get_match_data(&pdev->dev);
+	if (!p->data)
+		p->data = &s5l8940x_usbphy_data;
 	mutex_init(&p->lock);
-	if (p->data && p->data->cold_init) {
+	if (p->data->cold_init) {
 		p->refclk = devm_clk_get(&pdev->dev, "ref");
 		if (IS_ERR(p->refclk))
 			return dev_err_probe(&pdev->dev, PTR_ERR(p->refclk),
@@ -639,6 +741,10 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to ioremap PMGR\n");
 		return -ENOMEM;
 	}
+
+	ret = s5l_usbphy_hold_gates(p);
+	if (ret)
+		return ret;
 
 	/* usb-complex, for the HSIC enable bit: optional, the second reg. */
 	if (platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
@@ -672,9 +778,10 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id s5l_usbphy_of_match[] = {
+	{ .compatible = "apple,s5l8950x-otgphy", .data = &s5l8950x_usbphy_data },
 	{ .compatible = "apple,s5l8942x-otgphy", .data = &s5l8942x_usbphy_data },
-	{ .compatible = "apple,s5l8940x-otgphy" },
-	{ .compatible = "apple,s5l8930x-otgphy" },
+	{ .compatible = "apple,s5l8940x-otgphy", .data = &s5l8940x_usbphy_data },
+	{ .compatible = "apple,s5l8930x-otgphy", .data = &s5l8940x_usbphy_data },
 	{ .compatible = "apple,s5l8945x-usb1-phy" },
 	{ },
 };

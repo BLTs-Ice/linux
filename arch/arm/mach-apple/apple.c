@@ -17,6 +17,7 @@
 #include <asm/memory.h>
 
 void __init apple_s5l_pmccntr_enable_counter(void);
+bool apple_s5l_has_pmccntr(void);
 void __init apple_s5l_pmccntr_init(unsigned long rate);
 unsigned long __init apple_s5l_calibrate_cpu_hz(void);
 void __init apple_s5l_wdt_clocksource_init(void);
@@ -28,6 +29,10 @@ void __init apple_s5l_pmu_clkevt_init(unsigned long cpu_hz);
 static void __init apple_s5l_reserve(void)
 {
 	phys_addr_t phys = P105_FB_PHYS & ~(SZ_1M - 1);
+
+	/* The A6 boards describe iBoot's scanout in reserved-memory. */
+	if (of_machine_is_compatible("apple,s5l8950x"))
+		return;
 
 	memblock_remove(phys, P105_FB_PHYS - phys);
 }
@@ -100,6 +105,20 @@ static void __init apple_s5l_init_time(void)
 {
 	unsigned long cpu_hz;
 
+	/*
+	 * The A6's Swift cores are Apple's own (MIDR implementer 'a', 0x613f0001
+	 * on the iPhone 5) and have no ARM PMU: the first CP15 c9 write is an
+	 * undefined instruction, and Linux died on it in time_init. They get the
+	 * 24 MHz watchdog counter only (clocksource, sched_clock); the tick
+	 * comes from the AIC timer.
+	 */
+	if (!apple_s5l_has_pmccntr()) {
+		pr_info("No ARM PMU on this core (MIDR %#x): no cycle counter, no PMU tick\n",
+			read_cpuid_id());
+		apple_s5l_wdt_clocksource_init();
+		return;
+	}
+
 	/* Enable the cycle counter first, then measure it against the watchdog's
 	 * exact 24 MHz reference, and only then register the clocksource -- its
 	 * rate used to be a hardcoded 1 GHz guess, which made all wall-clock time
@@ -121,6 +140,7 @@ static void __init apple_s5l_init_time(void)
 static const char * const apple_s5l_dt_compat[] __initconst = {
 	"apple,s5l8940x",
 	"apple,s5l8942x",
+	"apple,s5l8950x",
 	NULL
 };
 
