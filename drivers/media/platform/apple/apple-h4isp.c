@@ -198,6 +198,14 @@ static const struct h4isp_size h4isp_rear_sizes[] = {
 	{ 640, 360, 2, 0x1df8 },	/* 640x360, 29.97 fps */
 };
 
+/* iPad 3 (J1/J2/J2A, sensor-type 8): 5 MP rear sensor (OV5651, 0x5651) */
+static const struct h4isp_size h4isp_rear_sizes_5mp[] = {
+	{ 1280, 720, 0, 0x1df8 },	/* of 1296x976, 720p */
+	{ 1280, 960, 0, 0x1df8 },	/* of 1296x976, 4:3 */
+	{ 1920, 1080, 1, 0x1df8 },	/* of 2048x1152, 1080p */
+	{ 2592, 1936, 2, 0x0f00 },	/* of 2604x1952, 5 MP */
+};
+
 static const struct h4isp_size h4isp_front_sizes[] = {
 	{ 640, 480, 0, 0x1df5 },	/* of 656x488, 29.96 fps */
 };
@@ -207,6 +215,11 @@ static const struct h4isp_cam_desc h4isp_cam_descs[H4ISP_CAMS] = {
 	  h4isp_rear_sizes, ARRAY_SIZE(h4isp_rear_sizes) },
 	{ "front", "Front camera", V4L2_CAMERA_ORIENTATION_FRONT,
 	  h4isp_front_sizes, ARRAY_SIZE(h4isp_front_sizes) },
+};
+
+static const struct h4isp_cam_desc h4isp_rear_5mp_desc = {
+	"rear", "Rear camera", V4L2_CAMERA_ORIENTATION_BACK,
+	h4isp_rear_sizes_5mp, ARRAY_SIZE(h4isp_rear_sizes_5mp),
 };
 
 /* memory the ISP sees: coherent, at one address of its own */
@@ -276,6 +289,7 @@ struct h4isp {
 	struct pinctrl_state *pins_active;
 	struct pinctrl_state *pins_idle;
 	struct gpio_desc *enable[H4ISP_CAMS];
+	struct gpio_desc *reset[H4ISP_CAMS];
 	u32 sensor_type;
 
 	/* the IOMMU: its page tables, one after the other, and its dummy page */
@@ -865,8 +879,9 @@ static void h4isp_flush_pending(struct h4isp *isp, struct h4isp_cam *cam)
 
 /*
  * The sensors (iOS's EnableSensor): their clock pins to the peripheral
- * function, 1 ms, each sensor's enable, 5 ms.  Off, the reverse, the clock
- * pins driven low as iBoot leaves them.
+ * function, 1 ms, each sensor's enable, and where a sensor has a reset
+ * line, 1 ms and its reset deasserted, 5 ms.  Off, the reverse: enables
+ * off, resets asserted, the clock pins driven low as iBoot leaves them.
  */
 static void h4isp_sensors(struct h4isp *isp, bool on)
 {
@@ -878,10 +893,17 @@ static void h4isp_sensors(struct h4isp *isp, bool on)
 		usleep_range(1000, 2000);
 		for (i = 0; i < H4ISP_CAMS; i++)
 			gpiod_set_value_cansleep(isp->enable[i], 1);
+		if (isp->reset[0] || isp->reset[1]) {
+			usleep_range(1000, 2000);
+			for (i = 0; i < H4ISP_CAMS; i++)
+				gpiod_set_value_cansleep(isp->reset[i], 0);
+		}
 		usleep_range(5000, 6000);
 	} else {
-		for (i = 0; i < H4ISP_CAMS; i++)
+		for (i = 0; i < H4ISP_CAMS; i++) {
 			gpiod_set_value_cansleep(isp->enable[i], 0);
+			gpiod_set_value_cansleep(isp->reset[i], 1);
+		}
 		if (isp->pins_idle)
 			pinctrl_select_state(isp->pinctrl, isp->pins_idle);
 	}
@@ -1129,14 +1151,14 @@ static int h4isp_power_up(struct h4isp *isp)
 	enable_irq(isp->irq);
 	isp->irq_enabled = true;
 
-	ret = h4isp_cmd_ch(isp, CMD_START, 0, 8);
-	if (ret)
-		goto err;
 	if (fw_log) {
 		memset(p, 0, sizeof(p));
 		p[2] = 1;
 		h4isp_cmd(isp, CMD_PRINT_ENABLE, p, 0xc, 1000);
 	}
+	ret = h4isp_cmd_ch(isp, CMD_START, 0, 8);
+	if (ret)
+		goto err;
 	if (!READ_ONCE(isp->irq_works)) {
 		dev_warn(isp->dev, "no interrupt from the ISP: polling it\n");
 		schedule_delayed_work(&isp->poll, 1);
@@ -1822,7 +1844,7 @@ static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 
 	cam->isp = isp;
 	cam->ch = ch;
-	cam->desc = &h4isp_cam_descs[ch];
+	cam->desc = (ch == 0 && isp->sensor_type == 8) ? &h4isp_rear_5mp_desc : &h4isp_cam_descs[ch];
 	cam->size = &cam->desc->sizes[0];
 	h4isp_fill_fmt(cam->size, &cam->fmt);
 	mutex_init(&cam->lock);
@@ -2059,6 +2081,12 @@ static int h4isp_probe(struct platform_device *pdev)
 	isp->enable[1] = devm_gpiod_get_optional(dev, "front-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(isp->enable[1]))
 		return dev_err_probe(dev, PTR_ERR(isp->enable[1]), "no front enable\n");
+	isp->reset[0] = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(isp->reset[0]))
+		return dev_err_probe(dev, PTR_ERR(isp->reset[0]), "no rear reset\n");
+	isp->reset[1] = devm_gpiod_get_optional(dev, "front-reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(isp->reset[1]))
+		return dev_err_probe(dev, PTR_ERR(isp->reset[1]), "no front reset\n");
 	isp->sensor_type = 6;
 	of_property_read_u32(dev->of_node, "apple,sensor-type", &isp->sensor_type);
 
