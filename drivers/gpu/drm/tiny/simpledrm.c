@@ -249,8 +249,16 @@ struct simpledrm_device {
 	 */
 	unsigned int rotation;
 	unsigned int scan_width, scan_height;
+	/*
+	 * A turned scanout is also offered in its own shape (mode_other, the
+	 * mode's width and height swapped), copied unturned, so that the
+	 * picture can be put on its side without the compositor turning it.
+	 */
+	struct drm_display_mode mode_other;
 	unsigned int zoom;
 	u32 *row;
+	/* one turned tile, SIMPLEDRM_TILE squared, for the NEON copy */
+	u32 *tile;
 
 	/* memory management */
 	struct iosys_map screen_base;
@@ -631,6 +639,16 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 
 #define SIMPLEDRM_TILE 32
 
+#if IS_BUILTIN(CONFIG_DRM_SIMPLEDRM) && IS_ENABLED(CONFIG_ARM) && \
+	IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+#include <asm/neon.h>
+#include <asm/simd.h>
+#include "simpledrm_neon.h"
+#define SIMPLEDRM_NEON 1
+#else
+#define SIMPLEDRM_NEON 0
+#endif
+
 /*
  * A turned scanout can also be presented at a fraction of its size, each
  * pixel then copied as a ZOOM x ZOOM block: compositors and clients without a
@@ -639,6 +657,35 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 static unsigned int simpledrm_zoom = 1;
 module_param_named(zoom, simpledrm_zoom, uint, 0444);
 MODULE_PARM_DESC(zoom, "Present a turned scanout at 1/zoom size, pixels enlarged in the copy (1 or 2)");
+
+/*
+ * Copy CLIP of the XRGB8888 framebuffer SRC to the scanout in its own shape,
+ * unturned.  At zoom z each pixel is a z x z block, as in
+ * simpledrm_blit_rotated.
+ */
+static void simpledrm_blit_straight(struct simpledrm_device *sdev,
+				    const u8 *src, unsigned int src_pitch,
+				    const struct drm_rect *clip)
+{
+	unsigned int z = sdev->zoom, w = clip->x2 - clip->x1, y, i, k;
+
+	for (y = clip->y1; y < clip->y2; y++) {
+		const u32 *px = (const u32 *)(src + y * src_pitch) + clip->x1;
+
+		if (z == 1) {
+			iosys_map_memcpy_to(&sdev->screen_base, y * sdev->pitch + clip->x1 * 4,
+					    px, w * 4);
+			continue;
+		}
+		for (i = 0; i < w; i++)
+			for (k = 0; k < z; k++)
+				sdev->row[i * z + k] = px[i];
+		for (k = 0; k < z; k++)
+			iosys_map_memcpy_to(&sdev->screen_base,
+					    (y * z + k) * sdev->pitch + clip->x1 * z * 4,
+					    sdev->row, w * z * 4);
+	}
+}
 
 /*
  * Copy CLIP of the upright XRGB8888 framebuffer SRC (pitch SRC_PITCH) to the
@@ -662,6 +709,28 @@ static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 		for (tx = clip->x1; tx < clip->x2; tx += SIMPLEDRM_TILE) {
 			unsigned int x2 = min_t(unsigned int, tx + SIMPLEDRM_TILE, clip->x2);
 
+#if SIMPLEDRM_NEON
+			/* the common case, unzoomed and turned 90, in 4x4 blocks */
+			if (z == 1 && sdev->rotation == 90 && sdev->tile && !((x2 - tx) & 3) &&
+			    !(count & 3) && may_use_simd()) {
+				unsigned int r;
+
+				kernel_neon_begin();
+				simpledrm_neon_turn90_tile(sdev->tile, SIMPLEDRM_TILE,
+							   src + ty * src_pitch + tx * 4, src_pitch,
+							   x2 - tx, count);
+				kernel_neon_end();
+				for (r = 0; r < x2 - tx; r++) {
+					size_t off = (tx + r) * sdev->pitch +
+						     (sdev->scan_width - y2) * 4;
+
+					iosys_map_memcpy_to(&sdev->screen_base, off,
+							    sdev->tile + r * SIMPLEDRM_TILE,
+							    count * 4);
+				}
+				continue;
+			}
+#endif
 			for (x = tx; x < x2; x++) {
 				const u8 *px = src + x * 4;
 				long step = src_pitch;
@@ -700,6 +769,7 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 	struct simpledrm_device *sdev = simpledrm_device_of_dev(dev);
 	struct drm_atomic_helper_damage_iter iter;
 	struct drm_rect damage;
+	bool other = false;
 	int ret, idx;
 
 	ret = drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
@@ -708,6 +778,10 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 
 	if (!drm_dev_enter(dev, &idx))
 		goto out_drm_gem_fb_end_cpu_access;
+
+	if (sdev->rotation)
+		other = drm_rect_width(&plane_state->dst) == sdev->mode_other.hdisplay &&
+			drm_rect_height(&plane_state->dst) == sdev->mode_other.vdisplay;
 
 	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
@@ -718,11 +792,15 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 			continue;
 
 		if (sdev->rotation) {
+			const u8 *src = shadow_plane_state->data[0].vaddr;
+
 			/* only the native format is offered when rotated */
 			if (fb->format != sdev->format || shadow_plane_state->data[0].is_iomem)
 				continue;
-			simpledrm_blit_rotated(sdev, shadow_plane_state->data[0].vaddr,
-					       fb->pitches[0], &damage);
+			if (other)
+				simpledrm_blit_straight(sdev, src, fb->pitches[0], &damage);
+			else
+				simpledrm_blit_rotated(sdev, src, fb->pitches[0], &damage);
 			continue;
 		}
 
@@ -788,7 +866,11 @@ static enum drm_mode_status simpledrm_crtc_helper_mode_valid(struct drm_crtc *cr
 {
 	struct simpledrm_device *sdev = simpledrm_device_of_dev(crtc->dev);
 
-	return drm_crtc_helper_mode_valid_fixed(crtc, mode, &sdev->mode);
+	enum drm_mode_status status = drm_crtc_helper_mode_valid_fixed(crtc, mode, &sdev->mode);
+
+	if (status != MODE_OK && sdev->rotation)
+		status = drm_crtc_helper_mode_valid_fixed(crtc, mode, &sdev->mode_other);
+	return status;
 }
 
 /*
@@ -818,7 +900,20 @@ static int simpledrm_connector_helper_get_modes(struct drm_connector *connector)
 {
 	struct simpledrm_device *sdev = simpledrm_device_of_dev(connector->dev);
 
-	return drm_connector_helper_get_modes_fixed(connector, &sdev->mode);
+	struct drm_display_mode *mode;
+	int count;
+
+	count = drm_connector_helper_get_modes_fixed(connector, &sdev->mode);
+	if (!sdev->rotation)
+		return count;
+	/* the scanout's own shape, after the upright (preferred) one */
+	mode = drm_mode_duplicate(connector->dev, &sdev->mode_other);
+	if (!mode)
+		return count;
+	mode->type |= DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(mode);
+	drm_mode_probed_add(connector, mode);
+	return count + 1;
 }
 
 static const struct drm_connector_helper_funcs simpledrm_connector_helper_funcs = {
@@ -962,6 +1057,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		sdev->rotation = 0;
 	}
 	if (sdev->rotation) {
+		sdev->tile = devm_kmalloc_array(&pdev->dev, SIMPLEDRM_TILE * SIMPLEDRM_TILE,
+						sizeof(u32), GFP_KERNEL);
 		sdev->row = devm_kmalloc_array(&pdev->dev, max(width, height), sizeof(u32),
 					       GFP_KERNEL);
 		if (!sdev->row)
@@ -984,6 +1081,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		drm_warn(dev, "zoom needs a turned scanout; ignored\n");
 	}
 	sdev->mode = simpledrm_mode(width, height, width_mm, height_mm);
+	if (sdev->rotation)
+		sdev->mode_other = simpledrm_mode(height, width, height_mm, width_mm);
 	sdev->format = format;
 	sdev->pitch = stride;
 
@@ -1056,9 +1155,14 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	max_width = max_t(unsigned long, width, DRM_SHADOW_PLANE_MAX_WIDTH);
 	max_height = max_t(unsigned long, height, DRM_SHADOW_PLANE_MAX_HEIGHT);
 
-	dev->mode_config.min_width = width;
+	if (sdev->rotation) {
+		/* both shapes: the upright mode and the scanout's own */
+		max_width = max_t(unsigned long, max(width, height), DRM_SHADOW_PLANE_MAX_WIDTH);
+		max_height = max_t(unsigned long, max(width, height), DRM_SHADOW_PLANE_MAX_HEIGHT);
+	}
+	dev->mode_config.min_width = sdev->rotation ? min(width, height) : width;
 	dev->mode_config.max_width = max_width;
-	dev->mode_config.min_height = height;
+	dev->mode_config.min_height = sdev->rotation ? min(width, height) : height;
 	dev->mode_config.max_height = max_height;
 	dev->mode_config.preferred_depth = format->depth;
 	dev->mode_config.funcs = &simpledrm_mode_config_funcs;
