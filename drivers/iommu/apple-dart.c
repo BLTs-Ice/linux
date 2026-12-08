@@ -121,6 +121,9 @@
 #define DART_STREAM_COMMAND_BUSY_TIMEOUT 100
 
 #define DART_T8020_ERROR_ADDR_HI 0x54
+/* the T8015 DART: the direction of the access, and the AXI ID of its master */
+#define DART_T8015_ERROR_WRITE BIT(10)
+#define DART_T8015_ERROR_AXI_ID 0x4c
 #define DART_T8020_ERROR_ADDR_LO 0x50
 
 #define DART_T8020_STREAMS_ENABLE 0xfc
@@ -269,6 +272,7 @@ struct apple_dart {
 	u32 supports_bypass : 1;
 	u32 four_level : 1;
 	u32 rpm : 1;	/* "apple,runtime-pm": powered with its masters */
+	u32 ignore_read_faults : 1;	/* "apple,ignore-read-faults" */
 
 	struct iommu_group *sid2group[DART_MAX_STREAMS];
 	struct iommu_device iommu;
@@ -521,10 +525,11 @@ static bool apple_dart_s5l8960x_smmu_tcr_matches(struct apple_dart *dart, u32 si
 {
 	u32 smmu;
 
-	if (!dart->smmu)
+	/* the SMMU has four streams, also behind a DART with more */
+	if (!dart->smmu || sid >= DART_S5L8960X_MAX_STREAMS)
 		return true;
 	smmu = readl(dart->smmu + DART_S5L8960X_SMMU_TCR) >> (sid * 8);
-	return !((smmu ^ apple_dart_s5l8960x_read_tcr(dart, sid)) & BIT(7));
+	return !((smmu ^ dart->hw->read_tcr(dart, sid)) & BIT(7));
 }
 
 static void apple_dart_s5l8960x_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
@@ -565,6 +570,30 @@ static u32 apple_dart_t8020_read_tcr(struct apple_dart *dart, u32 sid)
 static void apple_dart_t8020_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
 {
 	writel(val, dart->regs + DART_TCR(dart, sid));
+}
+
+/*
+ * A T8015 DART can sit behind an SMMU of the S5L8960X kind (dart-isp). iOS's
+ * AppleT8015DART enables a stream in the DART first and in the SMMU second;
+ * a stream the SMMU does not translate reaches memory untranslated.
+ */
+static void apple_dart_t8015_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
+{
+	u32 shift = sid * DART_S5L8960X_TCR_BITS_PER_STREAM;
+	unsigned long flags;
+	u32 tcr;
+
+	writel(val, dart->regs + DART_TCR(dart, sid));
+	if (!dart->smmu || sid >= DART_S5L8960X_MAX_STREAMS)
+		return;
+
+	spin_lock_irqsave(&dart->tcr_lock, flags);
+	readl(dart->regs + DART_TCR(dart, sid));
+	tcr = readl(dart->smmu + DART_S5L8960X_SMMU_TCR);
+	tcr &= ~(0x80U << shift);
+	tcr |= (val & 0x80U) << shift;
+	writel(tcr, dart->smmu + DART_S5L8960X_SMMU_TCR);
+	spin_unlock_irqrestore(&dart->tcr_lock, flags);
 }
 
 static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *stream_map)
@@ -788,6 +817,9 @@ static void apple_dart_t8015_set_configs(struct apple_dart *dart)
 		writel(dart->diag_config, dart->regs + DART_T8015_DIAG_CONFIG);
 	if (dart->has_fetch_config)
 		writel(dart->fetch_config, dart->regs + DART_T8015_FETCH_CONFIG);
+	if (dart->smmu && dart->has_error_reflector)
+		writel(dart->error_reflector,
+		       dart->smmu + DART_S5L8960X_SMMU_REFLECTOR);
 }
 
 /* Page tables and IOVA window of the S5L8960X family */
@@ -1974,6 +2006,58 @@ static irqreturn_t apple_dart_t8020_irq(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
+/*
+ * The T8015 DART reports what the T8020 does, and more: a cause may come with
+ * other bits (0x84 was seen), bit 10 tells a write from a read, and 0x4c holds
+ * the AXI ID of the master. iOS's AppleT8015DART asks the DART's client about
+ * a fault; the A11's camera driver answers that it is fine, and the DART
+ * then acknowledges it without a word. That ISP reads from addresses nobody
+ * mapped while it streams, about once a frame, and the error reflector
+ * completes those reads. "apple,ignore-read-faults" is that answer.
+ */
+static irqreturn_t apple_dart_t8015_irq(int irq, void *dev)
+{
+	struct apple_dart *dart = dev;
+	u32 error = readl(dart->regs + DART_T8020_ERROR);
+	u32 error_code = FIELD_GET(DART_T8020_ERROR_CODE, error);
+	u32 addr = readl(dart->regs + DART_T8020_ERROR_ADDR_LO);
+	u32 axi_id = readl(dart->regs + DART_T8015_ERROR_AXI_ID);
+	u8 stream_idx = FIELD_GET(DART_T8020_ERROR_STREAM, error);
+	bool write = error & DART_T8015_ERROR_WRITE;
+	const char *fault_name;
+
+	if (!(error & DART_T8020_ERROR_FLAG))
+		return IRQ_NONE;
+
+	if (error_code & DART_T8020_ERROR_NO_TTBR)
+		fault_name = "NO TTBR FOR IOVA";
+	else if (error_code & DART_T8020_ERROR_NO_PMD)
+		fault_name = "NO PMD FOR IOVA";
+	else if (error_code & DART_T8020_ERROR_NO_PTE)
+		fault_name = "NO PTE FOR IOVA";
+	else if (error_code & DART_T8020_ERROR_WRITE_FAULT)
+		fault_name = "WRITE FAULT";
+	else if (error_code & DART_T8020_ERROR_READ_FAULT)
+		fault_name = "READ FAULT";
+	else
+		fault_name = "unknown";
+
+	if (dart->ignore_read_faults && !write &&
+	    (error_code & (DART_T8020_ERROR_NO_TTBR | DART_T8020_ERROR_NO_PMD |
+			   DART_T8020_ERROR_NO_PTE)))
+		dev_dbg_ratelimited(dart->dev,
+			"ignored read: status:0x%x stream:%d axi:0x%x (%s) at 0x%x",
+			error, stream_idx, axi_id, fault_name, addr);
+	else
+		dev_err_ratelimited(dart->dev,
+			"translation fault: status:0x%x stream:%d code:0x%x (%s, %s, AXI ID 0x%x) at 0x%x",
+			error, stream_idx, error_code, fault_name,
+			write ? "write" : "read", axi_id, addr);
+
+	writel(error, dart->regs + DART_T8020_ERROR);
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t apple_dart_t8110_irq(int irq, void *dev)
 {
 	struct apple_dart *dart = dev;
@@ -2112,7 +2196,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	if (dart->hw->type == DART_S5L8960X) {
+	if (apple_dart_s5l8960x_family(dart)) {
 		smmu_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smmu");
 		if (smmu_res) {
 			dart->smmu = devm_ioremap_resource(dev, smmu_res);
@@ -2214,6 +2298,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 		goto err_clk_disable;
 
 	dart->rpm = of_property_read_bool(dev->of_node, "apple,runtime-pm");
+	dart->ignore_read_faults = of_property_read_bool(dev->of_node,
+							 "apple,ignore-read-faults");
 	ret = request_irq(dart->irq, dart->rpm ? apple_dart_rpm_irq : dart->hw->irq_handler,
 			  IRQF_SHARED, "apple-dart fault handler", dart);
 	if (ret)
@@ -2314,10 +2400,10 @@ static const struct apple_dart_hw apple_dart_hw_s5l8960x = {
 
 static const struct apple_dart_hw apple_dart_hw_t8015 = {
 	.type = DART_T8015,
-	.irq_handler = apple_dart_t8020_irq,
+	.irq_handler = apple_dart_t8015_irq,
 	.invalidate_tlb = apple_dart_t8015_hw_invalidate_tlb,
 	.read_tcr = apple_dart_t8020_read_tcr,
-	.write_tcr = apple_dart_t8020_write_tcr,
+	.write_tcr = apple_dart_t8015_write_tcr,
 	.oas = 36,
 	.fmt = APPLE_DART,
 	.max_sid_count = 16,
