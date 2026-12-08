@@ -156,6 +156,9 @@ drm_kms_helper-y := \
 	drm_self_refresh_helper.o \
 	drm_simple_kms_helper.o \
 	drm_vblank_helper.o
+ifeq ($(CONFIG_ARM64)$(CONFIG_KERNEL_MODE_NEON),yy)
+drm_kms_helper-y += drm_format_helper_arm64.o
+endif
 drm_kms_helper-$(CONFIG_DRM_PANEL_BRIDGE) += bridge/panel.o
 drm_kms_helper-$(CONFIG_DRM_FBDEV_EMULATION) += drm_fb_helper.o
 obj-$(CONFIG_DRM_KMS_HELPER) += drm_kms_helper.o
