@@ -294,6 +294,11 @@
 			interrupt-controller;
 		};
 
+		tempsensor_pmgr: tempsensor@23b2c4000 {
+			compatible = "apple,t8030-pmgr-tempsensor";
+			reg = <0x2 0x3b2c4000 0x0 0x28000>;
+		};
+
 		pinctrl_ap: pinctrl@23c100000 {
 			compatible = "apple,t8030-pinctrl",
 				     "apple,t8103-pinctrl";
@@ -317,6 +322,13 @@
 			pcie_pins: pcie-pins {
 				pinmux = <APPLE_PINMUX(33, 1)>;
 			};
+		};
+
+		dsi_bl: backlight@230400000 {
+			compatible = "apple,t8030-dsi-bl", "apple,dsi-bl";
+			reg = <0x2 0x30400000 0x0 0x100>;
+			power-domains = <&ps_mipi_dsi>;
+			status = "disabled";
 		};
 
 		i2c0: i2c@235010000 {
@@ -465,12 +477,24 @@
 			#performance-domain-cells = <0>;
 		};
 
+		tempsensor_acce: tempsensor@210ed0000 {
+			compatible = "apple,t8030-acce-tempsensor";
+			reg = <0x2 0x10ed0000 0x0 0x4000>;
+			#thermal-sensor-cells = <1>;
+		};
+
 		cpufreq_p: performance-controller@211e20000 {
 			compatible = "apple,t8030-cluster-cpufreq",
 				     "apple,t8103-cluster-cpufreq",
 				     "apple,cluster-cpufreq";
 			reg = <0x2 0x11e20000 0x0 0x1000>;
 			#performance-domain-cells = <0>;
+		};
+
+		tempsensor_acc: tempsensor@211ed0000 {
+			compatible = "apple,t8030-acc-tempsensor";
+			reg = <0x2 0x11ed0000 0x0 0x4000>;
+			#thermal-sensor-cells = <1>;
 		};
 
 		smc: smc@23e400000 {
