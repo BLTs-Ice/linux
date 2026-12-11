@@ -8,17 +8,21 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/hwmon.h>
+#include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/limits.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/mux/consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+
+#include "apple_tristar_accessory.h"
 
 #define SN2400_REG_STATUS		0x07
 #define SN2400_STATUS_VBUS		BIT(5)
@@ -55,6 +59,8 @@
 #define SN2400_INPUT_REG_STEP_UA	10000
 
 #define SN2400_MAX_VBUS_DROOP_UV	400000
+/* Below this a droop counts; above it VBUS is healthy whatever the no-load value */
+#define SN2400_DROOP_FLOOR_UV		4600000
 #define SN2400_MIN_VBUS_UV		4000000
 #define SN2400_FAST_POLL_MS		300
 #define SN2400_STABLE_POLL_MS		2000
@@ -162,9 +168,18 @@ struct sn2400_charger {
 	struct mutex lock;
 	/* Serializes conversions: the work and hwmon share 0x11/0x12. */
 	struct mutex adc_lock;
+	/*
+	 * Lightning accessory policy (USB host mode for the camera adapter),
+	 * on boards whose charger names the Tristar and the role switch. Its
+	 * lock serializes the policy's Tristar accesses and the calls below.
+	 */
+	struct tristar_accessory *acc;
+	struct mutex acc_lock;
 	enum sn2400_foldback_state state;
 	unsigned int max_input_ua;
 	unsigned int session_max_input_ua;
+	/* The USB session ended (grant 0): learn the next source anew */
+	bool session_reset;
 	/* What the USB host allows (dwc2 vbus_draw); 0 = no USB session */
 	unsigned int usb_grant_ua;
 	/* The cap the probe stopped at; 0 when VBUS droop stopped it */
@@ -398,10 +413,23 @@ static void sn2400_schedule(struct sn2400_charger *charger,
 	mutex_unlock(&charger->lock);
 }
 
+/*
+ * A source droops when VBUS falls well below its no-load value and also out of
+ * the healthy range. Hub and dock ports often sit at 5.2-5.3 V unloaded: 0.4 V
+ * below that is still a good 4.9 V, and backing off there capped the iPhone 7
+ * at 270 mA on a port that grants 500.
+ */
 static bool sn2400_vbus_drooped(struct sn2400_charger *charger, int vbus_uv)
 {
-	return charger->vbus_noload_uv > vbus_uv &&
-		charger->vbus_noload_uv - vbus_uv > SN2400_MAX_VBUS_DROOP_UV;
+	bool drooped = vbus_uv < SN2400_DROOP_FLOOR_UV &&
+		       charger->vbus_noload_uv > vbus_uv &&
+		       charger->vbus_noload_uv - vbus_uv > SN2400_MAX_VBUS_DROOP_UV;
+
+	if (drooped)
+		dev_info_ratelimited(charger->dev,
+				     "VBUS droop: %d mV, %d mV unloaded: lowering the input limit\n",
+				     vbus_uv / 1000, charger->vbus_noload_uv / 1000);
+	return drooped;
 }
 
 /*
@@ -437,10 +465,64 @@ static unsigned int sn2400_input_cap(struct sn2400_charger *charger)
 
 	if (sn2400_usb_host(charger, grant))
 		cap = min(cap, grant);
+	if (charger->acc) {
+		unsigned int ma = 0;
+
+		mutex_lock(&charger->acc_lock);
+		if (tristar_accessory_holds(charger->acc, &ma) && ma)
+			cap = min(cap, ma * 1000);
+		mutex_unlock(&charger->acc_lock);
+	}
 	if (charger->thermal_level == SN2400_THERMAL_REDUCED)
 		cap = min(cap, SN2400_THERMAL_REDUCED_UA);
 
 	return cap;
+}
+
+/* Tell the accessory policy what the USB host allows, once per poll. */
+static void sn2400_accessory_report(struct sn2400_charger *charger)
+{
+	if (!charger->acc)
+		return;
+	mutex_lock(&charger->acc_lock);
+	tristar_accessory_report(charger->acc,
+				 READ_ONCE(charger->usb_grant_ua) / 1000, false);
+	mutex_unlock(&charger->acc_lock);
+}
+
+static void sn2400_put_tristar(void *data)
+{
+	put_device(&((struct i2c_client *)data)->dev);
+}
+
+/*
+ * The Lightning accessory policy runs on boards whose charger names the
+ * Tristar (apple,tristar) and the port's role switch
+ * (apple,usb-role-switch). The SN2400 itself never touches the Tristar.
+ */
+static int sn2400_accessory_probe(struct sn2400_charger *charger)
+{
+	struct device *dev = charger->dev;
+	struct i2c_client *tristar;
+	struct device_node *np;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_TRISTAR_ACCESSORY) ||
+	    !IS_REACHABLE(CONFIG_APPLE_TRISTAR_CHARGER))
+		return 0;
+	np = of_parse_phandle(dev->of_node, "apple,tristar", 0);
+	if (!np)
+		return 0;
+	tristar = of_find_i2c_device_by_node(np);
+	of_node_put(np);
+	if (!tristar)
+		return dev_err_probe(dev, -EPROBE_DEFER, "Tristar not available yet\n");
+	ret = devm_add_action_or_reset(dev, sn2400_put_tristar, tristar);
+	if (ret)
+		return ret;
+
+	return tristar_accessory_probe(dev, tristar, &charger->acc_lock,
+				       &charger->acc);
 }
 
 /*
@@ -965,6 +1047,8 @@ static void sn2400_charger_work(struct work_struct *work)
 	int vbus_uv = 0;
 	int ret;
 
+	sn2400_accessory_report(charger);
+
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
 	if (ret)
 		goto fail_safe;
@@ -1002,6 +1086,18 @@ static void sn2400_charger_work(struct work_struct *work)
 	if (charger->vbus_absent)
 		charger->vbus_since = jiffies;
 	charger->vbus_absent = false;
+	/*
+	 * A cable moved between ports faster than SN2400_VBUS_DETACH_MS still
+	 * ends the USB session: the old port's droop limit says nothing about
+	 * the new one. Probe again from the full limit.
+	 */
+	if (READ_ONCE(charger->session_reset)) {
+		WRITE_ONCE(charger->session_reset, false);
+		charger->session_max_input_ua = charger->max_input_ua;
+		charger->settle_cap_ua = 0;
+		charger->target_limit_ua = 0;
+		charger->state = SN2400_FOLDBACK_IDLE;
+	}
 	sn2400_log_usb_host(charger);
 
 	sn2400_update_gauge(charger);
@@ -1174,6 +1270,8 @@ static void sn2400_charger_monitor_work(struct work_struct *work)
 	unsigned int status, input_reg, control_reg;
 	int ret;
 
+	sn2400_accessory_report(charger);
+
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
 	if (!ret)
 		ret = regmap_read(charger->regmap, SN2400_REG_INPUT_LIMIT,
@@ -1335,6 +1433,8 @@ static int sn2400_charger_set_property(struct power_supply *psy,
 		mutex_unlock(&charger->lock);
 		return 0;
 	}
+	if (!grant)
+		WRITE_ONCE(charger->session_reset, true);
 	WRITE_ONCE(charger->usb_grant_ua, grant);
 	dev_dbg(charger->dev, "USB host allows %u mA\n", grant / 1000);
 	if (charger->control && !charger->stopped)
@@ -1362,6 +1462,7 @@ static int sn2400_charger_stop(struct sn2400_charger *charger)
 	bool changed;
 	int ret;
 
+	tristar_accessory_stop(charger->acc);
 	mutex_lock(&charger->lock);
 	charger->stopped = true;
 	mutex_unlock(&charger->lock);
@@ -1555,6 +1656,12 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &charger->lock);
 	if (ret)
 		return ret;
+	ret = devm_mutex_init(&pdev->dev, &charger->acc_lock);
+	if (ret)
+		return ret;
+	ret = sn2400_accessory_probe(charger);
+	if (ret)
+		return ret;
 
 	if (control >= 0)
 		charger->control = control;
@@ -1716,6 +1823,7 @@ start:
 	mutex_unlock(&charger->lock);
 	schedule_delayed_work(&charger->work,
 			      msecs_to_jiffies(SN2400_FAST_POLL_MS));
+	tristar_accessory_start(charger->acc);
 
 	return 0;
 }
@@ -1744,6 +1852,7 @@ static int sn2400_charger_suspend(struct device *dev)
 	unsigned int status;
 	int ret;
 
+	tristar_accessory_stop(charger->acc);
 	mutex_lock(&charger->lock);
 	charger->stopped = true;
 	mutex_unlock(&charger->lock);
@@ -1787,6 +1896,7 @@ static int sn2400_charger_suspend(struct device *dev)
 
 restart:
 	sn2400_charger_start(charger, ret);
+	tristar_accessory_start(charger->acc);
 
 	return ret;
 }
@@ -1802,6 +1912,7 @@ static int sn2400_charger_resume(struct device *dev)
 	charger->capacity_read = false;
 	WRITE_ONCE(charger->thermal_checked, 0);
 	sn2400_charger_start(charger, -EAGAIN);
+	tristar_accessory_start(charger->acc);
 
 	return 0;
 }

@@ -177,6 +177,8 @@ struct pvr_apple {
 	bool devfreq_suspended;
 	ktime_t busy_since;
 	u64 busy_ns;
+	/* busy_ns summed since probe, never reset: for rates over any window */
+	u64 busy_total_ns;
 	u64 retired_total; /* retired or cancelled jobs, fence_lock */
 	/* per engine: run (fence bound) to fence signal, in us; fence_lock */
 	u64 job_us_last[APPLE_ENGINES], job_us_max[APPLE_ENGINES];
@@ -249,9 +251,10 @@ struct pvr_apple {
  * struct pvr_apple_chip - One chip's firmware processor, memory layout and jobs
  * @fw_name: Firmware file, unless the device tree names one (firmware-name).
  * @perf_state_max: Fastest Fender power state, used without an OPP table.
- * @fixed_perf_state: Stay in @perf_state_max even with an OPP table: the
- *	table only describes the states; the host changes none (no devfreq,
- *	no cooling device).
+ * @fixed_perf_state: Start in @perf_state_max unless explicitly overridden.
+ *	The host makes no frequency changes while running (no devfreq cooling).
+ * @fixed_perf_state_limit: Highest fixed override with a matching OPP.
+ *	Zero leaves overrides bounded by @perf_state_max.
  * @compute_slots: Compute jobs the firmware's memory holds at a time.
  * @render_job_size: Bytes @prepare_geom and @prepare_frag fill.
  * @geom_stream: How a geometry job's command stream from userspace is decoded.
@@ -306,6 +309,11 @@ struct pvr_apple {
  *	firmware at a time; 0 is 1. Above 1 a fragment job is submitted as soon
  *	as its geometry job was, not when that finished: the firmware orders
  *	the two. Scenes of different VMs never overlap.
+ * @fw_render_deps: The chip's render records can wait in the firmware for
+ *	another render job's finish stamp (FRAG->GEOM) and its rings keep
+ *	TA->TA and 3D->3D order; pvr_sync then turns a dependency on a render
+ *	job's finished fence into its scheduled fence plus a firmware wait
+ *	(pvr_apple_job_fw_deps()).
  * @own_pm_pages: The chip allocates the parameter manager's pages itself; a
  *	free list has none (pvr_apple_free_list_has_pages()).
  * @gate_off_ms: How long the GPU's power domain stays off before the firmware
@@ -376,6 +384,7 @@ struct pvr_apple_chip {
 	/* End of the image and its runtime data in the window; 0: PVR_APPLE_FW_RUNTIME */
 	u32 fw_runtime;
 	u32 perf_state_max;
+	u32 fixed_perf_state_limit;
 	bool fixed_perf_state;
 	u32 compute_slots;
 	size_t render_job_size;
@@ -387,6 +396,7 @@ struct pvr_apple_chip {
 	u32 frag_ext_mask;
 	const struct pvr_stream_cmd_defs *compute_stream;
 	unsigned int scenes;
+	bool fw_render_deps;
 	bool own_pm_pages;
 	unsigned int gate_off_ms;
 	unsigned int autosuspend_ms;
@@ -481,5 +491,15 @@ int pvr_apple_firmware_irq_init(struct pvr_apple *apple, int irq);
 void pvr_apple_firmware_notify(struct pvr_apple *apple);
 void pvr_apple_firmware_event(struct pvr_apple *apple);
 void pvr_apple_firmware_progress(struct pvr_apple *apple);
+bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched);
+struct pvr_apple_fw_deps {
+	u32 geom;
+	u32 frag;
+	bool has_geom;
+	bool has_frag;
+};
+
+int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
+			  struct dma_fence **wait_fence);
 
 #endif /* PVR_APPLE_CHIP_H */

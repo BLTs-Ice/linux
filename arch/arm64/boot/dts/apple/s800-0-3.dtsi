@@ -202,6 +202,7 @@
 				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
 					 <&disp0_dart 2>, <&disp0_dart 3>;
 				apple,dart-deferred-attach;
+				apple,dart-scanout-default;
 			};
 		};
 
@@ -514,6 +515,7 @@
 				power-domains = <&ps_usbotg>;
 				resets = <&ps_usbotg>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 
 			/* Moves the PHY between usbdev and the EHCI/OHCI pair. */

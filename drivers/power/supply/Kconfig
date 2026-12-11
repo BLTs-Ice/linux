@@ -408,6 +408,7 @@ config BATTERY_APPLE_D2186
 config APPLE_TRISTAR_CHARGER
 	tristate "Apple Tristar Lightning charging"
 	depends on MFD_SIMPLE_MFD_I2C && I2C
+	select APPLE_D2333_ADC if IIO
 	help
 	  Say Y here to enable charging on Apple devices with a Tristar
 	  (CBTL1610) Lightning port controller, such as the iPad 5 and iPad 6.
@@ -438,7 +439,8 @@ config APPLE_TRISTAR_ACCESSORY
 
 	  It needs the port's USB role switch (USB_ROLES_APPLE_S8000) and
 	  is active only on boards whose device tree names that switch for
-	  the charger.
+	  the charger. The SN2400 charger of the iPhone 7 runs the same
+	  policy when it is built in, or as a module with this one.
 
 config BATTERY_BQ27XXX_DT_UPDATES_NVM
 	bool "BQ27xxx support for update of NVM/flash data memory"
