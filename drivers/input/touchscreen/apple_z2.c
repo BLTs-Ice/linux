@@ -410,6 +410,11 @@ static bool apple_z2_is_j71b(const struct apple_z2 *z2)
 	return z2->variant == APPLE_Z2_VARIANT_J71B;
 }
 
+static bool apple_z2_is_j172(const struct apple_z2 *z2)
+{
+	return z2->variant == APPLE_Z2_VARIANT_J172;
+}
+
 static bool apple_z2_is_n61(const struct apple_z2 *z2)
 {
 	return z2->variant == APPLE_Z2_VARIANT_N61;
@@ -1376,6 +1381,16 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	}
 
 	payload_len = get_unaligned_le16(z2->rx_buf + 1);
+	/*
+	 * iPad 7: a header without a length announces nothing. The iPad 6 and
+	 * 8 paths clock no data phase after it. One clocked here anyway could
+	 * only be refused as a frame, and may leave the controller a transfer
+	 * out of step with the driver.
+	 */
+	if (apple_z2_is_j172(z2) && !payload_len) {
+		z2->runtime_queue_empty = true;
+		return 0;
+	}
 data_phase:
 	if (apple_z2_uses_gen1_data(z2) && !payload_len) {
 		z2->runtime_queue_empty = true;
@@ -4873,10 +4888,13 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
-	if (!error && apple_z2_is_j171a(z2)) {
+	if (!error && (apple_z2_is_j171a(z2) || apple_z2_is_j172(z2))) {
 		/*
 		 * Control replies can still be queued at the handoff, and an
 		 * edge during setup was taken as a boot interrupt: read once.
+		 * On the iPad 7 a touch during the boot leaves a report queued
+		 * whose edge came while the interrupt was masked; until it is
+		 * read the controller raises no further interrupt.
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
