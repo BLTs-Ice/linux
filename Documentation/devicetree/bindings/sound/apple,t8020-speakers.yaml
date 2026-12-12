@@ -59,7 +59,9 @@ properties:
     additionalProperties: false
     properties:
       sound-dai:
+        description: One shared codec or two independent speaker endpoints.
         minItems: 1
+        maxItems: 2
       dai-tdm-slot-tx-mask: true
       dai-tdm-slot-rx-mask: true
     required:
