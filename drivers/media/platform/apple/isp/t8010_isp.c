@@ -5117,6 +5117,32 @@ static const struct isp_soc isp_s8000 = {
  */
 static const char * const isp_s8001_rails[] = { "cam-avdd", "cam0", "cam1" };
 
+/*
+ * The A9X's front camera (IMX190, sensor 0x190) on iPadOS 16.7.16: its
+ * presets are 0 (1376x968), 4 (1376x776) and 3 (1296x968, the 2x2-binned
+ * 4:3 mode). The A9's 5 MP preset 3 (2592x1936) is not here: the firmware
+ * rejects that crop ("within [0,0][1296,968]") and its channel then stops
+ * answering (ChannelStop timed out).
+ */
+static const struct isp_mode isp_s8001_front_modes[] = {
+	S8000_FRONT(1024, 720, 0, 1376, 968, 192, 32),
+	S8000_FRONT(1376, 968, 0, 1376, 968, 192, 32),
+	S8000_FRONT(1280, 720, 4, 1376, 776, 192, 32),
+	S8000_FRONT(640, 360, 4, 1376, 776, 192, 32),
+	S8000_FRONT(1376, 776, 4, 1376, 776, 192, 32, .unlisted = true),
+	S8000_FRONT(1024, 768, 3, 1296, 968, 192, 32),
+	S8000_FRONT(640, 480, 3, 1296, 968, 192, 32),
+};
+
+static const struct isp_cam isp_s8001_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .af = true, .torch = true,
+	  .modes = isp_s8000_rear_modes, .n_modes = ARRAY_SIZE(isp_s8000_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2,
+	  .front = true,
+	  .modes = isp_s8001_front_modes, .n_modes = ARRAY_SIZE(isp_s8001_front_modes) },
+};
+
 static const struct isp_soc isp_s8001 = {
 	.name = "s8001-isp",
 	.fw_name = "apple/isp-s8000.bin",
@@ -5141,8 +5167,8 @@ static const struct isp_soc isp_s8001 = {
 	.n_pre_boot = ARRAY_SIZE(isp_s8000_pre_boot),
 	.stop_drain = 0x10081c,
 	.model = "S8001",
-	.cams = isp_s8000_cams,
-	.n_cams = ARRAY_SIZE(isp_s8000_cams),
+	.cams = isp_s8001_cams,
+	.n_cams = ARRAY_SIZE(isp_s8001_cams),
 	.a8_stream = true,
 	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
 	.torch_levels = isp_s8000_torch_levels,
