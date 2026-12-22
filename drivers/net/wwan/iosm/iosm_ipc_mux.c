@@ -121,6 +121,7 @@ static bool ipc_mux_session_open(struct iosm_mux *ipc_mux,
 	ipc_mux->session[if_id].ul_head_pad_len =
 		le32_to_cpu(open_session_resp->ul_head_pad_len);
 	ipc_mux->session[if_id].wwan = ipc_mux->wwan;
+	ipc_mux->session[if_id].if_id = if_id;
 
 	/* Reset the flow ctrl stats of the session */
 	ipc_mux->session[if_id].flow_ctl_en_cnt = 0;
