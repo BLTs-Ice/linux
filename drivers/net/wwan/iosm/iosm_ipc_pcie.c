@@ -283,6 +283,7 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 
 	/* Save the address of the PCI device configuration. */
 	ipc_pcie->pci = pci;
+	ipc_pcie->flags = pci_id->driver_data;
 
 	/* Update platform configuration */
 	ipc_pcie_config_init(ipc_pcie);
@@ -360,7 +361,8 @@ ret_fail:
 static const struct pci_device_id iosm_ipc_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7560_ID) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7360_ID) },
-	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7480_ID) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7480_ID),
+	  .driver_data = IPC_PCIE_KEEP_RUNNING },
 	{}
 };
 MODULE_DEVICE_TABLE(pci, iosm_ipc_ids);
@@ -429,6 +431,19 @@ static bool __maybe_unused ipc_pcie_is_accessible(struct pci_dev *pdev)
 	       pci_device_is_present(pdev);
 }
 
+/* Test if the modem has to keep running during the system sleep. In its boot
+ * ROM it does nothing on its own, and other sleep states than suspend-to-idle
+ * take the power away.
+ */
+static bool __maybe_unused ipc_pcie_keep_running(struct iosm_pcie *ipc_pcie)
+{
+	enum ipc_phase phase = ipc_pcie->imem->phase;
+
+	return (ipc_pcie->flags & IPC_PCIE_KEEP_RUNNING) &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	       phase != IPC_P_ROM && phase != IPC_P_OFF_REQ;
+}
+
 static int __maybe_unused ipc_pcie_suspend_cb(struct device *dev)
 {
 	struct iosm_pcie *ipc_pcie;
@@ -437,6 +452,17 @@ static int __maybe_unused ipc_pcie_suspend_cb(struct device *dev)
 	pdev = to_pci_dev(dev);
 
 	ipc_pcie = pci_get_drvdata(pdev);
+
+	if (ipc_pcie_is_accessible(pdev) && ipc_pcie_keep_running(ipc_pcie)) {
+		/* The PCI core leaves the power state of a device alone when
+		 * its driver has saved the configuration.
+		 */
+		pci_save_state(pdev);
+		/* The link and its DMA need the power domains of the host. */
+		device_set_awake_path(dev);
+		ipc_pcie->running_in_sleep = true;
+		return 0;
+	}
 
 	if (ipc_pcie_is_accessible(pdev)) {
 		switch (ipc_pcie->d3l2_support) {
@@ -469,6 +495,21 @@ static int __maybe_unused ipc_pcie_resume_cb(struct device *dev)
 	pdev = to_pci_dev(dev);
 
 	ipc_pcie = pci_get_drvdata(pdev);
+
+	if (ipc_pcie->running_in_sleep) {
+		ipc_pcie->running_in_sleep = false;
+
+		if (!ipc_pcie_is_accessible(pdev)) {
+			dev_err(dev, "modem lost during system sleep\n");
+			return -ENODEV;
+		}
+
+		/* The PCI core has just written the MSI registers again. Look
+		 * for events which the modem could not signal meanwhile.
+		 */
+		ipc_imem_irq_process(ipc_pcie->imem, 0);
+		return 0;
+	}
 
 	if (!ipc_pcie_is_accessible(pdev)) {
 		dev_warn(dev, "device inaccessible on resume, skipping MMIO\n");
