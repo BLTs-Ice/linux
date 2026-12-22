@@ -18,7 +18,8 @@ static void ipc_task_queue_handler(unsigned long data)
 	 * release in ipc_task_queue_add_task() and makes sure that the element
 	 * is read after the write position which covers it.
 	 */
-	while (q_rpos != smp_load_acquire(&ipc_task->q_wpos)) {
+	while (!READ_ONCE(ipc_task->paused) &&
+	       q_rpos != smp_load_acquire(&ipc_task->q_wpos)) {
 		/* Get the current first queue element. */
 		struct ipc_task_queue_args *args = &ipc_task->args[q_rpos];
 		int response;
@@ -107,6 +108,9 @@ ipc_task_queue_add_task(struct iosm_imem *ipc_imem,
 		/* Publish the element before the write position covers it. */
 		smp_store_release(&ipc_task->q_wpos, nextpos);
 		queued = true;
+
+		if (!ipc_task->paused)
+			tasklet_schedule(ipc_tasklet);
 	}
 
 	spin_unlock_irqrestore(&ipc_task->q_lock, flags);
@@ -117,8 +121,6 @@ ipc_task_queue_add_task(struct iosm_imem *ipc_imem,
 			kfree(msg);
 		return -EIO;
 	}
-
-	tasklet_schedule(ipc_tasklet);
 
 	if (!wait)
 		return 0;
@@ -173,6 +175,28 @@ int ipc_task_init(struct ipc_task *ipc_task)
 	tasklet_init(ipc_task->ipc_tasklet, ipc_task_queue_handler,
 		     (unsigned long)ipc_queue);
 	return 0;
+}
+
+void ipc_task_pause(struct ipc_task *ipc_task)
+{
+	struct ipc_task_queue *ipc_queue = &ipc_task->ipc_queue;
+
+	spin_lock_irq(&ipc_queue->q_lock);
+	WRITE_ONCE(ipc_queue->paused, ipc_queue->paused + 1);
+	spin_unlock_irq(&ipc_queue->q_lock);
+
+	tasklet_kill(ipc_task->ipc_tasklet);
+}
+
+void ipc_task_resume(struct ipc_task *ipc_task)
+{
+	struct ipc_task_queue *ipc_queue = &ipc_task->ipc_queue;
+
+	spin_lock_irq(&ipc_queue->q_lock);
+	WRITE_ONCE(ipc_queue->paused, ipc_queue->paused - 1);
+	if (!ipc_queue->paused)
+		tasklet_schedule(ipc_task->ipc_tasklet);
+	spin_unlock_irq(&ipc_queue->q_lock);
 }
 
 void ipc_task_deinit(struct ipc_task *ipc_task)

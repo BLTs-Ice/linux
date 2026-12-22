@@ -1144,7 +1144,7 @@ void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem)
 			synchronize_irq(pdev->irq + i);
 	}
 
-	tasklet_disable(ipc_imem->ipc_task->ipc_tasklet);
+	ipc_task_pause(ipc_imem->ipc_task);
 
 	ipc_imem->startup_timer_suspended =
 		hrtimer_cancel(&ipc_imem->startup_timer) != 0 ||
@@ -1157,7 +1157,7 @@ void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem)
 
 void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present)
 {
-	tasklet_enable(ipc_imem->ipc_task->ipc_tasklet);
+	ipc_task_resume(ipc_imem->ipc_task);
 
 	if (present && ipc_imem->startup_timer_suspended) {
 		ipc_imem->startup_timer_suspended = false;
