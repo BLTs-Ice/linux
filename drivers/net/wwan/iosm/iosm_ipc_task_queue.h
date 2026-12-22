@@ -12,27 +12,34 @@
 #define IPC_THREAD_QUEUE_SIZE 256
 
 /**
+ * struct ipc_task_queue_result - Result of a synchronous call
+ * @done:       Completed once the tasklet function has finished
+ * @response:   Return code of the tasklet function
+ */
+struct ipc_task_queue_result {
+	struct completion done;
+	int response;
+};
+
+/**
  * struct ipc_task_queue_args - Struct for Task queue elements
  * @ipc_imem:   Pointer to struct iosm_imem
  * @msg:        Message argument for tasklet function. (optional, can be NULL)
- * @completion: OS object used to wait for the tasklet function to finish for
- *              synchronous calls
+ * @result:     Result object of the waiting caller for synchronous calls
  * @func:       Function to be called in tasklet (tl) context
  * @arg:        Generic integer argument for tasklet function (optional)
  * @size:       Message size argument for tasklet function (optional)
- * @response:   Return code of tasklet function for synchronous calls
  * @is_copy:    Is true if msg contains a pointer to a copy of the original msg
  *              for async. calls that needs to be freed once the tasklet returns
  */
 struct ipc_task_queue_args {
 	struct iosm_imem *ipc_imem;
 	void *msg;
-	struct completion *completion;
+	struct ipc_task_queue_result *result;
 	int (*func)(struct iosm_imem *ipc_imem, int arg, void *msg,
 		    size_t size);
 	int arg;
 	size_t size;
-	int response;
 	u8 is_copy:1;
 };
 
