@@ -249,6 +249,9 @@ bool ipc_protocol_msg_process(struct iosm_imem *ipc_imem, int irq)
 	}
 
 	ipc_protocol->old_msg_tail = i;
+	if (msg_processed)
+		atomic_set(&ipc_protocol->msg_timeouts, 0);
+
 	return msg_processed;
 }
 
@@ -510,6 +513,9 @@ u32 ipc_protocol_completed_tds(struct iosm_protocol *ipc_protocol,
 
 	/* Read the TDs and buffers only after the tail which covers them. */
 	dma_rmb();
+
+	if (cnt)
+		atomic_set(&ipc_protocol->msg_timeouts, 0);
 
 	return cnt;
 }
