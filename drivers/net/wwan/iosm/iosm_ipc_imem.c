@@ -955,10 +955,15 @@ static bool ipc_imem_pipe_open(struct iosm_imem *ipc_imem,
 	};
 
 	if (ipc_protocol_msg_send(ipc_imem->ipc_protocol,
-				  IPC_MSG_PREP_PIPE_OPEN, &prep_args) == 0)
-		pipe->is_open = true;
+				  IPC_MSG_PREP_PIPE_OPEN, &prep_args)) {
+		/* Free the empty ring which was prepared for the message. */
+		ipc_protocol_pipe_cleanup(ipc_imem->ipc_protocol, pipe);
+		return false;
+	}
 
-	return pipe->is_open;
+	pipe->is_open = true;
+
+	return true;
 }
 
 /* Allocates the TDs for the given pipe along with firing HP update DB. */

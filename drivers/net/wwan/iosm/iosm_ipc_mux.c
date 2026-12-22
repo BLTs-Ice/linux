@@ -27,8 +27,7 @@ static int ipc_mux_channel_create(struct iosm_mux *ipc_mux)
 
 	if (!ipc_mux->channel) {
 		dev_err(ipc_mux->dev, "ipc_imem_channel_open failed");
-		ipc_mux->state = MUX_S_ERROR;
-		ipc_mux->event = MUX_E_NOT_APPLICABLE;
+		/* Stay inactive, the next session open tries again. */
 		return -ENODEV; /* MUX channel is not available. */
 	}
 
