@@ -721,9 +721,12 @@ adb_decode_err:
  *                      depending on Header.
  * @ipc_mux:            Pointer to MUX data-struct
  * @skb:                Pointer to ipc_skb.
+ *
+ * Returns: true if the packet carried datagrams, false for MUX commands.
  */
-void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
+bool ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 {
+	bool datagrams = false;
 	u32 signature;
 
 	/* The CP has completed this TD. Decode and clone CPU-owned data. */
@@ -738,9 +741,11 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 	switch (signature) {
 	case IOSM_AGGR_MUX_SIG_ADBH:	/* Aggregated Data Block Header */
 		mux_dl_adb_decode(ipc_mux, skb);
+		datagrams = true;
 		break;
 	case IOSM_AGGR_MUX_SIG_ADGH:
 		ipc_mux_dl_adgh_decode(ipc_mux, skb);
+		datagrams = true;
 		break;
 	case MUX_SIG_FCTH:
 		ipc_mux_dl_fcth_decode(ipc_mux, skb->data);
@@ -758,6 +763,8 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 
 free_skb:
 	dev_kfree_skb(skb);
+
+	return datagrams;
 }
 
 static int ipc_mux_ul_skb_alloc(struct iosm_mux *ipc_mux,

@@ -318,14 +318,16 @@ static void ipc_imem_boot_rx(struct iosm_imem *imem, struct sk_buff *skb)
 	rcu_read_unlock();
 }
 
-/* Analyze the packet type and distribute it. */
-static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
+/* Analyze the packet type and distribute it. Returns true if it is data for
+ * user space or the network stack, and not for the driver itself.
+ */
+static bool ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 				    struct ipc_pipe *pipe, struct sk_buff *skb)
 {
 	u16 port_id;
 
 	if (!skb)
-		return;
+		return false;
 
 	/* An AT/control or IP packet is expected. */
 	switch (pipe->channel->ctype) {
@@ -334,23 +336,27 @@ static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 		ipc_pcie_addr_unmap(ipc_imem->pcie, IPC_CB(skb)->len,
 				    IPC_CB(skb)->mapping,
 				    IPC_CB(skb)->direction);
+		if (ipc_is_trace_channel(ipc_imem, port_id)) {
+			ipc_trace_port_rx(ipc_imem, skb);
+			return false;
+		}
 		if (port_id == IPC_MEM_CTRL_CHL_ID_7)
 			ipc_imem_boot_rx(ipc_imem, skb);
-		else if (ipc_is_trace_channel(ipc_imem, port_id))
-			ipc_trace_port_rx(ipc_imem, skb);
 		else
 			wwan_port_rx(ipc_imem->ipc_port[port_id]->iosm_port,
 				     skb);
-		break;
+		return true;
 
 	case IPC_CTYPE_WWAN:
 		if (pipe->channel->if_id == IPC_MEM_MUX_IP_CH_IF_ID)
-			ipc_mux_dl_decode(ipc_imem->mux, skb);
+			return ipc_mux_dl_decode(ipc_imem->mux, skb);
 		break;
 	default:
 		dev_err(ipc_imem->dev, "Invalid channel type");
 		break;
 	}
+
+	return false;
 }
 
 /* Process the downlink data and pass them to the char or net layer. */
@@ -360,6 +366,7 @@ static void ipc_imem_dl_pipe_process(struct iosm_imem *ipc_imem,
 	struct ipc_mem_channel *channel;
 	u32 cnt, processed_td_cnt;
 	bool processed = false;
+	bool received = false;
 	struct sk_buff *skb;
 
 	channel = pipe->channel;
@@ -372,8 +379,14 @@ static void ipc_imem_dl_pipe_process(struct iosm_imem *ipc_imem,
 		skb = ipc_protocol_dl_td_process(ipc_imem->ipc_protocol, pipe);
 
 		/* Analyze the packet type and distribute it. */
-		ipc_imem_dl_skb_process(ipc_imem, pipe, skb);
+		received |= ipc_imem_dl_skb_process(ipc_imem, pipe, skb);
 	}
+
+	/* The data may announce an incoming call. If the modem may wake the
+	 * system, end the system sleep or stop the system on its way into it.
+	 */
+	if (received)
+		pm_wakeup_dev_event(ipc_imem->dev, IPC_DL_WAKEUP_MS, true);
 
 	/* try to allocate new empty DL SKbs from head..tail - 1*/
 	while (ipc_imem_dl_skb_alloc(ipc_imem, pipe))
