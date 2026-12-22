@@ -51,6 +51,12 @@ struct ipc_chnl_cfg;
  */
 #define IPC_TD_ALLOC_TIMER_PERIOD_MS 100
 
+/* Time for user space to process downlink data before the system may sleep
+ * again.
+ * unit : milliseconds
+ */
+#define IPC_DL_WAKEUP_MS 500
+
 /* Host sleep target is host */
 #define IPC_HOST_SLEEP_HOST 0
 
