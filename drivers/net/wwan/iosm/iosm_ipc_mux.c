@@ -471,6 +471,10 @@ void ipc_mux_deinit(struct iosm_mux *ipc_mux)
 		ipc_mux_schedule(ipc_mux, &mux_msg);
 	}
 
+	/* Take the MUX away from the tasklet before it is freed. */
+	ipc_mux->imem->mux = NULL;
+	ipc_task_sync(ipc_mux->imem->ipc_task);
+
 	/* Empty the ADB free list. */
 	free_list = &ipc_mux->ul_adb.free_list;
 

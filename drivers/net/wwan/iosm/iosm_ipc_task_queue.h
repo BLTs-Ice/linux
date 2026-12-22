@@ -86,6 +86,16 @@ int ipc_task_init(struct ipc_task *ipc_task);
 void ipc_task_deinit(struct ipc_task *ipc_task);
 
 /**
+ * ipc_task_sync - Wait until the tasklet has finished its current run.
+ * @ipc_task:	Pointer to ipc_task structure
+ *
+ * The tasklet uses pipes and other objects without a lock. Mark an object as
+ * closed and call this function before the object is freed. Must be called in
+ * process context.
+ */
+void ipc_task_sync(struct ipc_task *ipc_task);
+
+/**
  * ipc_task_pause - Stop the processing of tasks.
  * @ipc_task:	Pointer to ipc_task structure
  *

@@ -1552,6 +1552,9 @@ static int ipc_mux_tq_ul_trigger_encode(struct iosm_imem *ipc_imem, int arg,
 	struct iosm_mux *ipc_mux = ipc_imem->mux;
 	bool ul_data_pend = false;
 
+	if (!ipc_mux)
+		return 0;
+
 	/* Add session UL data to a ADB and ADGH */
 	ul_data_pend = ipc_mux_ul_data_encode(ipc_mux);
 	if (ul_data_pend) {

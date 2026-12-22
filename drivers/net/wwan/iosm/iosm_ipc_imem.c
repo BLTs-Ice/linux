@@ -130,7 +130,8 @@ ipc_imem_fast_update_timer_cb(struct hrtimer *hr_timer)
 static int ipc_imem_tq_adb_timer_cb(struct iosm_imem *ipc_imem, int arg,
 				    void *msg, size_t size)
 {
-	ipc_mux_ul_adb_finish(ipc_imem->mux);
+	if (ipc_imem->mux)
+		ipc_mux_ul_adb_finish(ipc_imem->mux);
 	return 0;
 }
 
@@ -235,10 +236,10 @@ bool ipc_imem_ul_write_td(struct iosm_imem *ipc_imem)
 	for (i = 0; i < ipc_imem->nr_of_channels; i++) {
 		channel = &ipc_imem->channels[i];
 
-		if (channel->state != IMEM_CHANNEL_ACTIVE)
-			continue;
-
 		pipe = &channel->ul_pipe;
+
+		if (channel->state != IMEM_CHANNEL_ACTIVE || !pipe->is_open)
+			continue;
 
 		/* Get the reference to the skbuf accumulator list. */
 		ul_list = &channel->ul_list;
@@ -1065,10 +1066,9 @@ void ipc_imem_channel_close(struct iosm_imem *ipc_imem, int channel_id)
 	if (ipc_imem->phase == IPC_P_RUN) {
 		ipc_imem_pipe_close(ipc_imem, &channel->ul_pipe);
 		ipc_imem_pipe_close(ipc_imem, &channel->dl_pipe);
+	} else {
+		ipc_imem_channel_release(ipc_imem, channel);
 	}
-
-	ipc_imem_pipe_cleanup(ipc_imem, &channel->ul_pipe);
-	ipc_imem_pipe_cleanup(ipc_imem, &channel->dl_pipe);
 
 channel_free:
 	ipc_imem_channel_free(channel);
@@ -1313,6 +1313,17 @@ void ipc_imem_pipe_cleanup(struct iosm_imem *ipc_imem, struct ipc_pipe *pipe)
 		ipc_pcie_kfree_skb(ipc_imem->pcie, skb);
 
 	ipc_protocol_pipe_cleanup(ipc_imem->ipc_protocol, pipe);
+}
+
+void ipc_imem_channel_release(struct iosm_imem *ipc_imem,
+			      struct ipc_mem_channel *channel)
+{
+	channel->ul_pipe.is_open = false;
+	channel->dl_pipe.is_open = false;
+	ipc_task_sync(ipc_imem->ipc_task);
+
+	ipc_imem_pipe_cleanup(ipc_imem, &channel->ul_pipe);
+	ipc_imem_pipe_cleanup(ipc_imem, &channel->dl_pipe);
 }
 
 /* Send IPC protocol uninit to the modem when Link is active. */

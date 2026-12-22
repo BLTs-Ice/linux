@@ -548,6 +548,14 @@ void ipc_imem_hrtimer_stop(struct hrtimer *hr_timer);
 void ipc_imem_pipe_cleanup(struct iosm_imem *ipc_imem, struct ipc_pipe *pipe);
 
 /**
+ * ipc_imem_channel_release - Free the pipes of a channel without telling CP.
+ * @ipc_imem:	Pointer to imem data-struct
+ * @channel:	Channel to release
+ */
+void ipc_imem_channel_release(struct iosm_imem *ipc_imem,
+			      struct ipc_mem_channel *channel);
+
+/**
  * ipc_imem_pipe_close - Send msg to device to close pipe
  * @ipc_imem:	Pointer to imem data-struct
  * @pipe:	Pipe to be closed
