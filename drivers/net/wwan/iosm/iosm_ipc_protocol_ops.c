@@ -51,8 +51,6 @@ void ipc_protocol_msg_hp_update(struct iosm_imem *ipc_imem)
 
 	/* Update head pointer and fire doorbell. */
 	ipc_protocol->p_ap_shm->msg_head = cpu_to_le32(new_head);
-	ipc_protocol->old_msg_tail =
-		le32_to_cpu(ipc_protocol->p_ap_shm->msg_tail);
 
 	ipc_pm_signal_hpda_doorbell(&ipc_protocol->pm, IPC_HP_MR, false);
 }
