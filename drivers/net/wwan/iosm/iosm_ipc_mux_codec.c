@@ -151,6 +151,10 @@ int ipc_mux_dl_acb_send_cmds(struct iosm_mux *ipc_mux, u32 cmd_type, u8 if_id,
 	union mux_type_cmdh cmdh;
 	int ret = 0;
 
+	/* Nobody answers any more. */
+	if (ipc_mux->imem->phase == IPC_P_OFF_REQ)
+		return -ENODEV;
+
 	acb->if_id = if_id;
 	ret = ipc_mux_acb_alloc(ipc_mux);
 	if (ret)

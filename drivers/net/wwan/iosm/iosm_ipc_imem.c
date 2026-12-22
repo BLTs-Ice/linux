@@ -697,7 +697,6 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 
 err_ipc_mux_deinit:
 	ipc_mux_deinit(ipc_imem->mux);
-	ipc_imem->mux = NULL;
 err_out:
 	ipc_uevent_send(ipc_imem->dev, UEVENT_CD_READY_LINK_DOWN);
 }
@@ -1035,8 +1034,10 @@ void ipc_imem_pipe_close(struct iosm_imem *ipc_imem, struct ipc_pipe *pipe)
 	union ipc_msg_prep_args prep_args = { .pipe_close.pipe = pipe };
 
 	pipe->is_open = false;
-	ipc_protocol_msg_send(ipc_imem->ipc_protocol, IPC_MSG_PREP_PIPE_CLOSE,
-			      &prep_args);
+	/* The tasklet has left the pipe when it sends the message. */
+	if (ipc_protocol_msg_send(ipc_imem->ipc_protocol,
+				  IPC_MSG_PREP_PIPE_CLOSE, &prep_args) == -ENODEV)
+		ipc_task_sync(ipc_imem->ipc_task);
 
 	ipc_imem_pipe_cleanup(ipc_imem, pipe);
 }
@@ -1357,33 +1358,55 @@ static void ipc_imem_device_ipc_uninit(struct iosm_imem *ipc_imem)
 	}
 }
 
+/* Ignore the modem from here on. The tasklet updates the phase, too. */
+static void ipc_imem_set_off_req(struct iosm_imem *ipc_imem)
+{
+	ipc_task_pause(ipc_imem->ipc_task);
+	ipc_imem->phase = IPC_P_OFF_REQ;
+	ipc_task_resume(ipc_imem->ipc_task);
+}
+
 void ipc_imem_cleanup(struct iosm_imem *ipc_imem)
 {
-	ipc_imem->phase = IPC_P_OFF_REQ;
+	/* No interface may be added from here on. */
+	disable_work_sync(&ipc_imem->run_state_worker);
+
+	/* Do not wait for answers of a modem which is gone. */
+	if (!ipc_pcie_check_data_link_active(ipc_imem->pcie))
+		ipc_imem_set_off_req(ipc_imem);
 
 	/* forward MDM_NOT_READY to listeners */
 	ipc_uevent_send(ipc_imem->dev, UEVENT_MDM_NOT_READY);
 
-	hrtimer_cancel(&ipc_imem->td_alloc_timer);
-	hrtimer_cancel(&ipc_imem->tdupdate_timer);
-	hrtimer_cancel(&ipc_imem->fast_update_timer);
-	hrtimer_cancel(&ipc_imem->startup_timer);
-
-	/* cancel the workqueue */
-	cancel_work_sync(&ipc_imem->run_state_worker);
-
+	/* CP closes its sessions and pipes here, and does not use their
+	 * buffers any more. Its answers have to be processed for that.
+	 */
 	if (test_and_clear_bit(FULLY_FUNCTIONAL, &ipc_imem->flag)) {
-		ipc_mux_deinit(ipc_imem->mux);
-		ipc_imem->mux = NULL;
 		ipc_debugfs_deinit(ipc_imem);
 		ipc_wwan_deinit(ipc_imem->wwan);
+		ipc_mux_deinit(ipc_imem->mux);
 		ipc_port_deinit(ipc_imem->ipc_port);
 	}
+
+	ipc_imem_set_off_req(ipc_imem);
 
 	if (test_and_clear_bit(IOSM_DEVLINK_INIT, &ipc_imem->flag))
 		ipc_devlink_deinit(ipc_imem->ipc_devlink);
 
+	/* Stop the tasklet before the timers, because it starts them. */
+	ipc_task_pause(ipc_imem->ipc_task);
+	hrtimer_cancel(&ipc_imem->startup_timer);
+	hrtimer_cancel(&ipc_imem->tdupdate_timer);
+	hrtimer_cancel(&ipc_imem->fast_update_timer);
+	hrtimer_cancel(&ipc_imem->td_alloc_timer);
+	hrtimer_cancel(&ipc_imem->adb_timer);
+
 	ipc_imem_device_ipc_uninit(ipc_imem);
+
+	/* The interrupt handler uses the task queue, and CP the memory. */
+	ipc_release_irq(ipc_imem->pcie);
+	pci_clear_master(ipc_imem->pcie->pci);
+
 	ipc_imem_channel_reset(ipc_imem);
 
 	ipc_protocol_deinit(ipc_imem->ipc_protocol);

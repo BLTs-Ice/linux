@@ -83,6 +83,10 @@ int ipc_protocol_msg_send(struct iosm_protocol *ipc_protocol,
 	/* Trap if called from non-preemptible context */
 	might_sleep();
 
+	/* Nobody answers any more. */
+	if (ipc_protocol->imem->phase == IPC_P_OFF_REQ)
+		return -ENODEV;
+
 	response.status = IPC_MEM_MSG_CS_INVALID;
 	init_completion(&response.completion);
 
