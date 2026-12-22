@@ -49,12 +49,14 @@ struct ipc_task_queue_args {
  * @args:       Message queue of the IPC ipc_task
  * @q_rpos:     First queue element to process.
  * @q_wpos:     First free element of the input queue.
+ * @paused:     Elements are queued, but not processed, while this is not 0.
  */
 struct ipc_task_queue {
 	spinlock_t q_lock; /* for atomic operation on queue */
 	struct ipc_task_queue_args args[IPC_THREAD_QUEUE_SIZE];
 	unsigned int q_rpos;
 	unsigned int q_wpos;
+	unsigned int paused;
 };
 
 /**
@@ -82,6 +84,22 @@ int ipc_task_init(struct ipc_task *ipc_task);
  * @ipc_task:	Pointer to ipc_task structure
  */
 void ipc_task_deinit(struct ipc_task *ipc_task);
+
+/**
+ * ipc_task_pause - Stop the processing of tasks.
+ * @ipc_task:	Pointer to ipc_task structure
+ *
+ * No task runs any more when this function returns. New tasks stay in the
+ * queue until ipc_task_resume() was called as often as this function. Must be
+ * called in process context.
+ */
+void ipc_task_pause(struct ipc_task *ipc_task);
+
+/**
+ * ipc_task_resume - Continue the processing of tasks after ipc_task_pause().
+ * @ipc_task:	Pointer to ipc_task structure
+ */
+void ipc_task_resume(struct ipc_task *ipc_task);
 
 /**
  * ipc_task_queue_send_task - Synchronously/Asynchronously call a function in
