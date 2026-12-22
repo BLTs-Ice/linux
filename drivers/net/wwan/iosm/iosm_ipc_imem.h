@@ -302,7 +302,7 @@ enum ipc_phase {
  * @ipc_status:			local ipc_status
  * @nr_of_channels:		number of configured channels
  * @startup_timer:		startup timer for NAND support.
- * @hrtimer_period:		Hr timer period
+ * @startup_timer_period:	Period of the startup timer
  * @tdupdate_timer:		Delay the TD update doorbell.
  * @fast_update_timer:		forced head pointer update delay timer.
  * @td_alloc_timer:		Timer for DL pipe TD allocation retry
@@ -353,7 +353,7 @@ struct iosm_imem {
 	u32 ipc_status;
 	u32 nr_of_channels;
 	struct hrtimer startup_timer;
-	ktime_t hrtimer_period;
+	ktime_t startup_timer_period;
 	struct hrtimer tdupdate_timer;
 	struct hrtimer fast_update_timer;
 	struct hrtimer td_alloc_timer;
