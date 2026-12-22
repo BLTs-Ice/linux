@@ -1559,6 +1559,13 @@ static int ipc_mux_tq_ul_trigger_encode(struct iosm_imem *ipc_imem, int arg,
 	if (!ipc_mux)
 		return 0;
 
+	/* Reset the debounce flag before looking at the queues. A packet which
+	 * is added later triggers this function again.
+	 */
+	ipc_mux->ev_mux_net_transmit_pending = false;
+	/* Pairs with the barrier in ipc_mux_ul_trigger_encode(). */
+	smp_mb();
+
 	/* Add session UL data to a ADB and ADGH */
 	ul_data_pend = ipc_mux_ul_data_encode(ipc_mux);
 	if (ul_data_pend) {
@@ -1568,8 +1575,6 @@ static int ipc_mux_tq_ul_trigger_encode(struct iosm_imem *ipc_imem, int arg,
 		/* Delay the doorbell irq */
 		ipc_imem_td_update_timer_start(ipc_mux->imem);
 	}
-	/* reset the debounce flag */
-	ipc_mux->ev_mux_net_transmit_pending = false;
 
 	return 0;
 }
@@ -1607,21 +1612,25 @@ int ipc_mux_ul_trigger_encode(struct iosm_mux *ipc_mux, int if_id,
 		goto out;
 	}
 
-	/* Add skb to the uplink skb accumulator. */
+	dev_dbg(ipc_mux->dev, "mux ul if[%d] qlen=%d/%u, len=%d/%d, prio=%d",
+		if_id, skb_queue_len(&session->ul_list), session->ul_list.qlen,
+		skb->len, skb->truesize, skb->priority);
+
+	/* Add skb to the uplink skb accumulator, which owns it from here on. */
 	skb_queue_tail(&session->ul_list, skb);
+
+	/* Pairs with the barrier in ipc_mux_tq_ul_trigger_encode(). */
+	smp_mb();
 
 	/* Inform the IPC kthread to pass uplink IP packets to CP. */
 	if (!ipc_mux->ev_mux_net_transmit_pending) {
 		ipc_mux->ev_mux_net_transmit_pending = true;
-		ret = ipc_task_queue_send_task(ipc_mux->imem,
-					       ipc_mux_tq_ul_trigger_encode, 0,
-					       NULL, 0, false);
-		if (ret)
-			goto out;
+		/* If this fails the packet waits for the next trigger. */
+		if (ipc_task_queue_send_task(ipc_mux->imem,
+					     ipc_mux_tq_ul_trigger_encode, 0,
+					     NULL, 0, false))
+			ipc_mux->ev_mux_net_transmit_pending = false;
 	}
-	dev_dbg(ipc_mux->dev, "mux ul if[%d] qlen=%d/%u, len=%d/%d, prio=%d",
-		if_id, skb_queue_len(&session->ul_list), session->ul_list.qlen,
-		skb->len, skb->truesize, skb->priority);
 	ret = 0;
 out:
 	return ret;
