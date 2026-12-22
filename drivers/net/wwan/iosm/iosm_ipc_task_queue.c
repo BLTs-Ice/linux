@@ -177,6 +177,12 @@ int ipc_task_init(struct ipc_task *ipc_task)
 	return 0;
 }
 
+void ipc_task_sync(struct ipc_task *ipc_task)
+{
+	tasklet_disable(ipc_task->ipc_tasklet);
+	tasklet_enable(ipc_task->ipc_tasklet);
+}
+
 void ipc_task_pause(struct ipc_task *ipc_task)
 {
 	struct ipc_task_queue *ipc_queue = &ipc_task->ipc_queue;
