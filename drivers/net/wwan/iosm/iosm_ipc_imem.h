@@ -330,6 +330,8 @@ enum ipc_phase {
  * @run_state_worker:		Pointer to worker component for device
  *				setup operations to be called when modem
  *				reaches RUN state
+ * @lost_worker:		Removes the interfaces of a modem which does not
+ *				respond any more
  * @ev_irq_pending:		0 means inform the IPC tasklet to
  *				process the irq actions.
  * @flag:			Flag to monitor the state of driver
@@ -376,6 +378,7 @@ struct iosm_imem {
 	int device_sleep;
 	bool boot_sleep_queued;
 	struct work_struct run_state_worker;
+	struct work_struct lost_worker;
 	u8 ev_irq_pending[IPC_IRQ_VECTORS];
 	unsigned long flag;
 	u8 td_update_timer_suspended:1,
@@ -435,6 +438,15 @@ void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem);
  * @present:	True when PCIe device is accessible after resume
  */
 void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present);
+
+/**
+ * ipc_imem_modem_lost - Remove the interfaces, because CP does not respond.
+ * @ipc_imem:	Pointer to imem data-struct
+ *
+ * Users of the ports see a hangup. The interfaces return when the driver is
+ * bound to the modem again.
+ */
+void ipc_imem_modem_lost(struct iosm_imem *ipc_imem);
 
 /**
  * ipc_imem_cleanup -	Inform CP and free the shared memory resources.

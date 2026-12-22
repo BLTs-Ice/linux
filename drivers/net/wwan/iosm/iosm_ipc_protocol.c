@@ -124,6 +124,10 @@ int ipc_protocol_msg_send(struct iosm_protocol *ipc_protocol,
 				ipc_protocol_msg_pipe_nr(prep, prep_args));
 			ipc_uevent_send(ipc_protocol->pcie->dev,
 					UEVENT_MDM_TIMEOUT);
+			if (atomic_inc_return(&ipc_protocol->msg_timeouts) >=
+			    IPC_MSG_MAX_TIMEOUTS &&
+			    ipc_protocol->imem->phase == IPC_P_RUN)
+				ipc_imem_modem_lost(ipc_protocol->imem);
 			return -ETIMEDOUT;
 		}
 	}

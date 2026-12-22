@@ -501,7 +501,8 @@ static int __maybe_unused ipc_pcie_resume_cb(struct device *dev)
 
 		if (!ipc_pcie_is_accessible(pdev)) {
 			dev_err(dev, "modem lost during system sleep\n");
-			return -ENODEV;
+			ipc_imem_modem_lost(ipc_pcie->imem);
+			return 0;
 		}
 
 		/* The PCI core has just written the MSI registers again. Look
@@ -514,6 +515,7 @@ static int __maybe_unused ipc_pcie_resume_cb(struct device *dev)
 	if (!ipc_pcie_is_accessible(pdev)) {
 		dev_warn(dev, "device inaccessible on resume, skipping MMIO\n");
 		ipc_imem_pm_unquiesce(ipc_pcie->imem, false);
+		ipc_imem_modem_lost(ipc_pcie->imem);
 		return 0;
 	}
 

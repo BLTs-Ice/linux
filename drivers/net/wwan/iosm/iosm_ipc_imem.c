@@ -1366,9 +1366,43 @@ static void ipc_imem_set_off_req(struct iosm_imem *ipc_imem)
 	ipc_task_resume(ipc_imem->ipc_task);
 }
 
+/* Remove the ports and network interfaces of the running modem. */
+static void ipc_imem_remove_interfaces(struct iosm_imem *ipc_imem)
+{
+	if (!test_and_clear_bit(FULLY_FUNCTIONAL, &ipc_imem->flag))
+		return;
+
+	ipc_debugfs_deinit(ipc_imem);
+	ipc_wwan_deinit(ipc_imem->wwan);
+	ipc_mux_deinit(ipc_imem->mux);
+	ipc_port_deinit(ipc_imem->ipc_port);
+}
+
+static void ipc_imem_lost_worker(struct work_struct *instance)
+{
+	struct iosm_imem *ipc_imem =
+		container_of(instance, struct iosm_imem, lost_worker);
+
+	/* It may be adding the interfaces right now. */
+	disable_work_sync(&ipc_imem->run_state_worker);
+
+	dev_err(ipc_imem->dev,
+		"modem does not respond any more, removing its interfaces\n");
+
+	ipc_imem_set_off_req(ipc_imem);
+	ipc_uevent_send(ipc_imem->dev, UEVENT_MDM_NOT_READY);
+	ipc_imem_remove_interfaces(ipc_imem);
+}
+
+void ipc_imem_modem_lost(struct iosm_imem *ipc_imem)
+{
+	schedule_work(&ipc_imem->lost_worker);
+}
+
 void ipc_imem_cleanup(struct iosm_imem *ipc_imem)
 {
 	/* No interface may be added from here on. */
+	disable_work_sync(&ipc_imem->lost_worker);
 	disable_work_sync(&ipc_imem->run_state_worker);
 
 	/* Do not wait for answers of a modem which is gone. */
@@ -1381,12 +1415,7 @@ void ipc_imem_cleanup(struct iosm_imem *ipc_imem)
 	/* CP closes its sessions and pipes here, and does not use their
 	 * buffers any more. Its answers have to be processed for that.
 	 */
-	if (test_and_clear_bit(FULLY_FUNCTIONAL, &ipc_imem->flag)) {
-		ipc_debugfs_deinit(ipc_imem);
-		ipc_wwan_deinit(ipc_imem->wwan);
-		ipc_mux_deinit(ipc_imem->mux);
-		ipc_port_deinit(ipc_imem->ipc_port);
-	}
+	ipc_imem_remove_interfaces(ipc_imem);
 
 	ipc_imem_set_off_req(ipc_imem);
 
@@ -1524,6 +1553,7 @@ struct iosm_imem *ipc_imem_init(struct iosm_pcie *pcie, unsigned int device_id,
 	ipc_imem->ipc_task->dev = ipc_imem->dev;
 
 	INIT_WORK(&ipc_imem->run_state_worker, ipc_imem_run_state_worker);
+	INIT_WORK(&ipc_imem->lost_worker, ipc_imem_lost_worker);
 
 	ipc_imem->ipc_protocol = ipc_protocol_init(ipc_imem);
 
