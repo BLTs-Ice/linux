@@ -357,23 +357,14 @@ static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 static void ipc_imem_dl_pipe_process(struct iosm_imem *ipc_imem,
 				     struct ipc_pipe *pipe)
 {
-	s32 cnt = 0, processed_td_cnt = 0;
 	struct ipc_mem_channel *channel;
-	u32 head = 0, tail = 0;
+	u32 cnt, processed_td_cnt;
 	bool processed = false;
 	struct sk_buff *skb;
 
 	channel = pipe->channel;
 
-	ipc_protocol_get_head_tail_index(ipc_imem->ipc_protocol, pipe, &head,
-					 &tail);
-	if (pipe->old_tail != tail) {
-		if (pipe->old_tail < tail)
-			cnt = tail - pipe->old_tail;
-		else
-			cnt = pipe->nr_of_entries - pipe->old_tail + tail;
-	}
-
+	cnt = ipc_protocol_completed_tds(ipc_imem->ipc_protocol, pipe);
 	processed_td_cnt = cnt;
 
 	/* Seek for pipes with pending DL data. */
@@ -419,22 +410,12 @@ static void ipc_imem_ul_pipe_process(struct iosm_imem *ipc_imem,
 				     struct ipc_pipe *pipe)
 {
 	struct ipc_mem_channel *channel;
-	u32 tail = 0, head = 0;
 	struct sk_buff *skb;
-	s32 cnt = 0;
+	u32 cnt;
 
 	channel = pipe->channel;
 
-	/* Get the internal phase. */
-	ipc_protocol_get_head_tail_index(ipc_imem->ipc_protocol, pipe, &head,
-					 &tail);
-
-	if (pipe->old_tail != tail) {
-		if (pipe->old_tail < tail)
-			cnt = tail - pipe->old_tail;
-		else
-			cnt = pipe->nr_of_entries - pipe->old_tail + tail;
-	}
+	cnt = ipc_protocol_completed_tds(ipc_imem->ipc_protocol, pipe);
 
 	/* Free UL buffers. */
 	while (cnt--) {
