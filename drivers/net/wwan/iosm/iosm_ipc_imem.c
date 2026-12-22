@@ -715,8 +715,12 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 	bool ul_pending = false;
 	int i;
 
+	/* Clear the flag before looking at the shared memory. Otherwise an
+	 * update could be missed here while its interrupt still finds the flag
+	 * set and is dropped.
+	 */
 	if (irq != IMEM_IRQ_DONT_CARE)
-		ipc_imem->ev_irq_pending[irq] = false;
+		smp_store_mb(ipc_imem->ev_irq_pending[irq], false);
 
 	/* Get the internal phase. */
 	old_phase = ipc_imem->phase;
@@ -1560,11 +1564,13 @@ mmio_init_fail:
 void ipc_imem_irq_process(struct iosm_imem *ipc_imem, int irq)
 {
 	/* Debounce IPC_EV_IRQ. */
-	if (ipc_imem && !ipc_imem->ev_irq_pending[irq]) {
-		ipc_imem->ev_irq_pending[irq] = true;
-		ipc_task_queue_send_task(ipc_imem, ipc_imem_tq_irq_cb, irq,
-					 NULL, 0, false);
-	}
+	if (!ipc_imem || READ_ONCE(ipc_imem->ev_irq_pending[irq]))
+		return;
+
+	WRITE_ONCE(ipc_imem->ev_irq_pending[irq], true);
+	if (ipc_task_queue_send_task(ipc_imem, ipc_imem_tq_irq_cb, irq, NULL, 0,
+				     false))
+		WRITE_ONCE(ipc_imem->ev_irq_pending[irq], false);
 }
 
 void ipc_imem_td_update_timer_suspend(struct iosm_imem *ipc_imem, bool suspend)
