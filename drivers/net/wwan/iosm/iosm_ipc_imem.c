@@ -89,14 +89,10 @@ static int ipc_imem_tq_td_alloc_timer(struct iosm_imem *ipc_imem, int arg,
 		ipc_protocol_doorbell_trigger(ipc_imem->ipc_protocol,
 					      IPC_HP_DL_PROCESS);
 
-	if (retry_allocation) {
-		ipc_imem->hrtimer_period =
-		ktime_set(0, IPC_TD_ALLOC_TIMER_PERIOD_MS * 1000 * 1000ULL);
-		if (!hrtimer_active(&ipc_imem->td_alloc_timer))
-			hrtimer_start(&ipc_imem->td_alloc_timer,
-				      ipc_imem->hrtimer_period,
-				      HRTIMER_MODE_REL);
-	}
+	if (retry_allocation && !hrtimer_active(&ipc_imem->td_alloc_timer))
+		hrtimer_start(&ipc_imem->td_alloc_timer,
+			      ms_to_ktime(IPC_TD_ALLOC_TIMER_PERIOD_MS),
+			      HRTIMER_MODE_REL);
 	return 0;
 }
 
@@ -202,14 +198,10 @@ void ipc_imem_td_update_timer_start(struct iosm_imem *ipc_imem)
 		return;
 	}
 
-	if (!hrtimer_active(&ipc_imem->tdupdate_timer)) {
-		ipc_imem->hrtimer_period =
-		ktime_set(0, TD_UPDATE_DEFAULT_TIMEOUT_USEC * 1000ULL);
-		if (!hrtimer_active(&ipc_imem->tdupdate_timer))
-			hrtimer_start(&ipc_imem->tdupdate_timer,
-				      ipc_imem->hrtimer_period,
-				      HRTIMER_MODE_REL);
-	}
+	if (!hrtimer_active(&ipc_imem->tdupdate_timer))
+		hrtimer_start(&ipc_imem->tdupdate_timer,
+			      us_to_ktime(TD_UPDATE_DEFAULT_TIMEOUT_USEC),
+			      HRTIMER_MODE_REL);
 }
 
 void ipc_imem_hrtimer_stop(struct hrtimer *hr_timer)
@@ -224,13 +216,10 @@ void ipc_imem_hrtimer_stop(struct hrtimer *hr_timer)
  */
 void ipc_imem_adb_timer_start(struct iosm_imem *ipc_imem)
 {
-	if (!hrtimer_active(&ipc_imem->adb_timer)) {
-		ipc_imem->hrtimer_period =
-			ktime_set(0, IOSM_AGGR_MUX_ADB_FINISH_TIMEOUT_NSEC);
+	if (!hrtimer_active(&ipc_imem->adb_timer))
 		hrtimer_start(&ipc_imem->adb_timer,
-			      ipc_imem->hrtimer_period,
+			      ns_to_ktime(IOSM_AGGR_MUX_ADB_FINISH_TIMEOUT_NSEC),
 			      HRTIMER_MODE_REL);
-	}
 }
 
 bool ipc_imem_ul_write_td(struct iosm_imem *ipc_imem)
@@ -416,12 +405,10 @@ static void ipc_imem_dl_pipe_process(struct iosm_imem *ipc_imem,
 	 * Start Fast update timer only for IP channel if all the TDs were
 	 * used in last process.
 	 */
-	if (processed && (processed_td_cnt == pipe->nr_of_entries - 1)) {
-		ipc_imem->hrtimer_period =
-		ktime_set(0, FORCE_UPDATE_DEFAULT_TIMEOUT_USEC * 1000ULL);
+	if (processed && (processed_td_cnt == pipe->nr_of_entries - 1))
 		hrtimer_start(&ipc_imem->fast_update_timer,
-			      ipc_imem->hrtimer_period, HRTIMER_MODE_REL);
-	}
+			      us_to_ktime(FORCE_UPDATE_DEFAULT_TIMEOUT_USEC),
+			      HRTIMER_MODE_REL);
 
 	if (ipc_imem->app_notify_dl_pend)
 		complete(&ipc_imem->dl_pend_sem);
@@ -528,21 +515,22 @@ static int ipc_imem_tq_startup_timer_cb(struct iosm_imem *ipc_imem, int arg,
 	if (ipc_imem_phase_update(ipc_imem) != IPC_P_RUN)
 		return -EIO;
 
-	if (ipc_mmio_get_ipc_state(ipc_imem->mmio) ==
-	    IPC_MEM_DEVICE_IPC_UNINIT) {
+	switch (ipc_mmio_get_ipc_state(ipc_imem->mmio)) {
+	case IPC_MEM_DEVICE_IPC_UNINIT:
 		ipc_imem->ipc_requested_state = IPC_MEM_DEVICE_IPC_INIT;
 
 		ipc_doorbell_fire(ipc_imem->pcie, IPC_DOORBELL_IRQ_IPC,
 				  IPC_MEM_DEVICE_IPC_INIT);
 
-		ipc_imem->hrtimer_period = ktime_set(0, 100 * 1000UL * 1000ULL);
 		/* reduce period to 100 ms to check for mmio init state */
+		ipc_imem->startup_timer_period = ms_to_ktime(100);
 		if (!hrtimer_active(&ipc_imem->startup_timer))
 			hrtimer_start(&ipc_imem->startup_timer,
-				      ipc_imem->hrtimer_period,
+				      ipc_imem->startup_timer_period,
 				      HRTIMER_MODE_REL);
-	} else if (ipc_mmio_get_ipc_state(ipc_imem->mmio) ==
-		   IPC_MEM_DEVICE_IPC_INIT) {
+		break;
+
+	case IPC_MEM_DEVICE_IPC_INIT:
 		/* Startup complete  - disable timer */
 		ipc_imem_hrtimer_stop(&ipc_imem->startup_timer);
 
@@ -551,6 +539,17 @@ static int ipc_imem_tq_startup_timer_cb(struct iosm_imem *ipc_imem, int arg,
 		ipc_imem->ipc_requested_state = IPC_MEM_DEVICE_IPC_RUNNING;
 		ipc_doorbell_fire(ipc_imem->pcie, IPC_DOORBELL_IRQ_IPC,
 				  IPC_MEM_DEVICE_IPC_RUNNING);
+		break;
+
+	case IPC_MEM_DEVICE_IPC_RUNNING:
+		/* A modem booted by the host sets up the IPC for its boot
+		 * loader and keeps it. There is nothing left to wait for.
+		 */
+		ipc_imem_hrtimer_stop(&ipc_imem->startup_timer);
+		break;
+
+	default:
+		break;
 	}
 
 	return 0;
@@ -565,9 +564,9 @@ static enum hrtimer_restart ipc_imem_startup_timer_cb(struct hrtimer *hr_timer)
 	if (test_bit(0, &ipc_imem->pcie->suspend))
 		return HRTIMER_NORESTART;
 
-	if (ktime_to_ns(ipc_imem->hrtimer_period)) {
+	if (ktime_to_ns(ipc_imem->startup_timer_period)) {
 		hrtimer_forward_now(&ipc_imem->startup_timer,
-				    ipc_imem->hrtimer_period);
+				    ipc_imem->startup_timer_period);
 		result = HRTIMER_RESTART;
 	}
 
@@ -832,14 +831,10 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 	ul_pending |= ipc_imem_ul_write_td(ipc_imem);
 
 	/* if UL data is pending restart TD update timer */
-	if (ul_pending) {
-		ipc_imem->hrtimer_period =
-		ktime_set(0, TD_UPDATE_DEFAULT_TIMEOUT_USEC * 1000ULL);
-		if (!hrtimer_active(&ipc_imem->tdupdate_timer))
-			hrtimer_start(&ipc_imem->tdupdate_timer,
-				      ipc_imem->hrtimer_period,
-				      HRTIMER_MODE_REL);
-	}
+	if (ul_pending && !hrtimer_active(&ipc_imem->tdupdate_timer))
+		hrtimer_start(&ipc_imem->tdupdate_timer,
+			      us_to_ktime(TD_UPDATE_DEFAULT_TIMEOUT_USEC),
+			      HRTIMER_MODE_REL);
 
 	/* If CP has executed the transition
 	 * from IPC_INIT to IPC_RUNNING in the PSI
@@ -866,14 +861,10 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 	/* Reset the expected CP state. */
 	ipc_imem->ipc_requested_state = IPC_MEM_DEVICE_IPC_DONT_CARE;
 
-	if (retry_allocation) {
-		ipc_imem->hrtimer_period =
-		ktime_set(0, IPC_TD_ALLOC_TIMER_PERIOD_MS * 1000 * 1000ULL);
-		if (!hrtimer_active(&ipc_imem->td_alloc_timer))
-			hrtimer_start(&ipc_imem->td_alloc_timer,
-				      ipc_imem->hrtimer_period,
-				      HRTIMER_MODE_REL);
-	}
+	if (retry_allocation && !hrtimer_active(&ipc_imem->td_alloc_timer))
+		hrtimer_start(&ipc_imem->td_alloc_timer,
+			      ms_to_ktime(IPC_TD_ALLOC_TIMER_PERIOD_MS),
+			      HRTIMER_MODE_REL);
 }
 
 /* Callback by tasklet for handling interrupt events. */
@@ -1175,7 +1166,7 @@ void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present)
 		if (ipc_imem->phase == IPC_P_ROM &&
 		    !hrtimer_active(&ipc_imem->startup_timer))
 			hrtimer_start(&ipc_imem->startup_timer,
-				      ipc_imem->hrtimer_period,
+				      ipc_imem->startup_timer_period,
 				      HRTIMER_MODE_REL);
 	}
 }
@@ -1418,11 +1409,11 @@ static int ipc_imem_config(struct iosm_imem *ipc_imem)
 	/* Either CP shall be in the power off or power on phase. */
 	switch (phase) {
 	case IPC_P_ROM:
-		ipc_imem->hrtimer_period = ktime_set(0, 1000 * 1000 * 1000ULL);
+		ipc_imem->startup_timer_period = ms_to_ktime(1000);
 		/* poll execution stage (for delayed start, e.g. NAND) */
 		if (!hrtimer_active(&ipc_imem->startup_timer))
 			hrtimer_start(&ipc_imem->startup_timer,
-				      ipc_imem->hrtimer_period,
+				      ipc_imem->startup_timer_period,
 				      HRTIMER_MODE_REL);
 		return 0;
 
