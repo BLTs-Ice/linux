@@ -76,6 +76,15 @@ static enum drm_gpu_sched_stat pvr_apple_timedout_job(struct drm_sched_job *sche
 	int err;
 
 	/*
+	 * System sleep freezes the scheduler's work, but its timeout may still
+	 * expire: at thaw it then runs before free_job of a job that had ended
+	 * before the GPU was stopped. Nothing hangs, and a reset would lose the
+	 * job's context for nothing.
+	 */
+	if (dma_fence_is_signaled(&sched_job->s_fence->finished))
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+
+	/*
 	 * Report the hang, restart the GPU (every job in flight ends with
 	 * -ETIMEDOUT) and accept no further jobs on the guilty context, the
 	 * one whose job the GPU is stuck on (pvr_apple_mark_guilty()): its
