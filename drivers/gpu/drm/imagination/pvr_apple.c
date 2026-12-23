@@ -2869,8 +2869,8 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	pvr_apple_devfreq_suspend(apple);
 	mutex_lock(&apple->submit_lock);
 	dev_warn(dev, "resetting the GPU\n");
+	/* Jobs still in the schedulers keep their order, as in pvr_apple_suspend() */
 	pvr_apple_cancel_fences(apple, -ETIMEDOUT);
-	pvr_apple_forget_scenes(apple);
 	spin_lock_irq(&apple->fence_lock);
 	apple->busy_since = 0;
 	spin_unlock_irq(&apple->fence_lock);
@@ -2945,7 +2945,12 @@ int pvr_apple_suspend(struct pvr_device *pvr_dev)
 	n = pvr_apple_cancel_fences(apple, -ETIMEDOUT);
 	if (n)
 		dev_warn(dev, "%u GPU jobs ended unfinished before sleep\n", n);
-	pvr_apple_forget_scenes(apple);
+	/*
+	 * The schedulers may hold jobs back until after sleep, a fragment job
+	 * whose geometry job is lost now among them: later jobs stay ordered
+	 * after those (no pvr_apple_forget_scenes()), or a new geometry job
+	 * would run next to a waiting one and take its fragment job.
+	 */
 	spin_lock_irq(&apple->fence_lock);
 	apple->busy_since = 0;
 	spin_unlock_irq(&apple->fence_lock);
