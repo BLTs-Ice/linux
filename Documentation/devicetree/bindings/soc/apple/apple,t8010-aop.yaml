@@ -356,6 +356,27 @@ properties:
       - compatible
     additionalProperties: false
 
+  prox:
+    type: object
+    description:
+      The proximity sensor beside the earpiece, which the firmware runs.
+    properties:
+      compatible:
+        const: apple,t8015-aop-prox
+
+      apple,prox-calibration:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 144
+        maxItems: 144
+        description:
+          The unit's factory calibration of the sensor, the prox-calibration
+          property of the Apple device tree. No bootloader copies it yet; the
+          sensor also works without it.
+
+    required:
+      - compatible
+    additionalProperties: false
+
   turtle:
     type: object
     description: The force sensor under the Home button.
