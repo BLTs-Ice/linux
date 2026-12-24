@@ -32,7 +32,8 @@
 /* Total number of Maximum IPC IRQ vectors used for IPC */
 #define IPC_IRQ_VECTORS IPC_MSI_VECTORS
 
-/* Flags of the PCI ID table for differences between the supported modems.
+/* Flags for differences between the supported modems, from the PCI ID table or
+ * set in probe.
  *
  * IPC_PCIE_KEEP_RUNNING: The control channel does not survive a sleep state
  * which is forced by the host. Leave the modem in D0 and serve it during
