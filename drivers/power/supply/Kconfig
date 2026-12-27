@@ -1358,4 +1358,14 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config MACSMC_PD_BUDGET_KUNIT_TEST
+	tristate "KUnit tests for the Apple SMC Lightning budget" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Check profile matching and the limits for starting and renewing
+	  a Lightning input budget using synthetic data only. Exercise
+	  stale events, source changes and battery thresholds without
+	  enabling the experimental controller or accessing hardware.
+
 endif # POWER_SUPPLY
