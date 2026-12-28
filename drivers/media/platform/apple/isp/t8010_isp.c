@@ -140,6 +140,12 @@
 #define CMD_CH_RECYCLE_MODE	0x10e	/* CH_BUFFER_RECYCLE_MODE_SET */
 #define CMD_CH_RECYCLE_START	0x10f	/* CH_BUFFER_RECYCLE_START */
 #define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height */
+#define CMD_CH_TM_DEPTH		0x128	/* TIMEMACHINE_DEPTH_SET: u16 frames kept, u16 scheme */
+#define CMD_CH_TM_CAPTURE	0x12a	/* TIMEMACHINE_CAPTURE_NOW, see isp_still_read() */
+#define CMD_CH_POOL_RETURN	0x15b	/* BUFFER_POOL_RETURN: u32 pool type */
+#define CMD_CH_AE_BRACKETING	0x234	/* s16 mode (-1: none), u32 4 */
+#define CMD_CH_STILL_CONFIG	0xb07	/* CAPTURE_OUTPUT_CONFIG_SET: as CH_OUTPUT_CONFIG */
+#define CMD_CH_STILL_CROP	0xb0b	/* CAPTURE_OUTPUT_CROP_SET: x, y, width, height */
 #define CMD_CH_ZOOM_MAX_GET	0x80f	/* +0xc: u16 the scaler's top zoom, 6.10 */
 #define CMD_CH_ZOOM		0x810	/* u16 zoom, 6.10 */
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
@@ -200,6 +206,7 @@
 #define POOLS_PER_CHAN		22	/* H9: global pool id = channel * 22 + type */
 #define POOL_META		0
 #define POOL_PREVIEW		1
+#define POOL_STILL		7	/* the capture output's frames */
 #define BUF_ACK			0x80000000
 
 /* PMGR: the sensors' reference clocks (option 0 on D10: source 1, divider 22) */
@@ -400,6 +407,7 @@ struct isp_mode {
 	bool unlisted;		/* taken when asked for (a size or a rate), not enumerated */
 	bool uhd;		/* 3840x2160: only with the "UHD Video" control */
 	bool unbinned;		/* from the whole sensor: only with "Unbinned Video" */
+	bool stills;		/* the camera's largest size can be read as stills meanwhile */
 	u16 crop_w, crop_h;	/* the preset's size, the crop of the A8's stream setup */
 };
 
@@ -457,6 +465,8 @@ struct isp_video {
 	struct media_pad pad;		/* the video node's sink */
 	struct v4l2_subdev sensor;	/* the camera as a sensor, for media-controller programs */
 	struct media_pad sensor_pad;
+	struct video_device still_dev;	/* stills by read(), see isp_still_read() */
+	struct v4l2_pix_format still_fmt;
 	struct v4l2_ctrl *exp_auto, *exp_abs, *again, *ev_bias, *awb, *wb_temp, *lock3a;
 	struct v4l2_ctrl *focus_auto, *focus_abs, *led_mode, *torch, *zoom;
 	bool starting;			/* in start_streaming (isp->lock) */
@@ -552,6 +562,12 @@ struct t8010_isp {
 	void *buf_msgs;			/* a message area per BUF_H2T slot */
 	u32 buf_msgs_rel;
 	int latest;			/* newest returned preview buffer, -1: none */
+	/* the still being read (isp_still_read()): its buffer's tag, -1: none */
+	int still_tag;
+	bool still_enabled;		/* firmware accepted the one-frame history */
+	bool still_set, still_done;	/* the capture output is set up; the frame is back */
+	struct completion still_back;
+	struct mutex still_lock;	/* one still at a time */
 	u32 frames;
 	bool hold;			/* don't requeue: keep the latest frame */
 	u32 last_reply[64];
@@ -1138,6 +1154,11 @@ static void isp_service_buf_t2h(struct t8010_isp *isp)
 			if (isp_is_spare(isp->streaming, tag)) {
 				isp->streaming->dropped++;
 				isp_spare_check(isp, requeue, &nr);
+				continue;
+			}
+			if ((int)tag == isp->still_tag) {
+				isp->still_done = pool == b->pool;
+				complete(&isp->still_back);
 				continue;
 			}
 			if (isp_pool_kind(isp, b->pool, NULL) == POOL_META)
@@ -1812,6 +1833,11 @@ static void isp_unboot(struct t8010_isp *isp)
 	isp->hold = false;
 	isp->buf_msgs = NULL;
 	isp->latest = -1;
+	isp->still_tag = -1;
+	isp->still_enabled = false;
+	isp->still_set = false;
+	isp->still_done = false;
+	complete(&isp->still_back);
 	isp->frames = 0;
 	memset(isp->smallocs, 0, sizeof(isp->smallocs));
 	isp_heap_destroy(&isp->heap);
@@ -2917,6 +2943,16 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_cmd_simple(isp, CMD_CH_SIF_PIXEL_FORMAT, 0x10, (u32[]){ ch, 1 }, 2, NULL);
 	if (!ret)
 		ret = isp_set_rate(isp, v);
+	/*
+	 * A stream that gives stills: the firmware keeps the newest frame (its
+	 * "time machine", one deep) for isp_still_read() to ask for. Before
+	 * CH_START, which allocates a raw buffer more for it.
+	 */
+	if (!ret && m->stills) {
+		isp->still_enabled = !isp_cmd_simple(isp, CMD_CH_TM_DEPTH, 0x10, on, 2, NULL);
+		if (!isp->still_enabled)
+			dev_warn(isp->dev, "channel %u: no stills (depth rejected)\n", ch);
+	}
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_START, 0xc, &ch, 1, NULL);
 	if (!ret)
@@ -3045,6 +3081,8 @@ static bool isp_video_busy(struct t8010_isp *isp, struct isp_video *v)
 	for (i = 0; i < SPARE_BUFS; i++)
 		if (v->spare[i] >= 0 && isp->bufs[v->spare[i]].queued)
 			return true;
+	if (isp->still_tag >= 0 && isp->bufs[isp->still_tag].queued)
+		return true;
 	return false;
 }
 
@@ -3101,6 +3139,22 @@ static void isp_stream_stop(struct t8010_isp *isp, struct isp_video *v)
 			b->used = false;
 		}
 	}
+	if (isp->still_tag >= 0) {
+		struct isp_buf *b = &isp->bufs[isp->still_tag];
+
+		if (b->queued) {
+			dev_warn(isp->dev, "still buffer not returned\n");
+			isp->wedged = true;
+		} else {
+			isp_free(isp, &isp->heap, isp->win + b->rel, b->size);
+			b->used = false;
+		}
+		isp->still_tag = -1;
+	}
+	isp->still_enabled = false;
+	isp->still_set = false;
+	isp->still_done = false;
+	complete(&isp->still_back);	/* a reader finds its stream gone */
 	if (v->dropped)
 		dev_dbg(isp->dev, "%s: %u frames dropped (the application held every buffer)\n",
 			v->vdev.name, v->dropped);
@@ -3841,6 +3895,164 @@ static int isp_video_release(struct file *file)
 	return ret;
 }
 
+/*
+ * Stills: while a camera streams one of its "stills" modes (a small picture
+ * scaled from the whole sensor), a read() of its stills node gives the newest
+ * frame at the sensor's size, as iOS takes a photo without stopping the
+ * viewfinder (H10ISP's StillImageCaptureNow). The firmware's capture output
+ * gets its crop and format once per stream; a still is a buffer handed to its
+ * pool, then TIMEMACHINE_CAPTURE_NOW for one frame, the newest it keeps.
+ */
+static ssize_t isp_still_read(struct file *file, char __user *ubuf, size_t count, loff_t *pos)
+{
+	struct isp_video *v = video_drvdata(file);
+	struct t8010_isp *isp = v->isp;
+	const struct v4l2_pix_format *f = &v->still_fmt;
+	u32 ch = v->ch, size = f->sizeimage;
+	void *frame = NULL;
+	struct isp_buf *b;
+	unsigned int idx;
+	ssize_t ret;
+	int tag;
+
+	if (!count)
+		return 0;
+	if (file->f_flags & O_NONBLOCK)
+		return -EAGAIN;
+	if (count < size)
+		return -EINVAL;
+	if (mutex_lock_interruptible(&isp->still_lock))
+		return -ERESTARTSYS;
+	mutex_lock(&isp->lock);
+	if (isp->streaming != v || !isp->booted || v->stopping || !isp->still_enabled) {
+		ret = -EPIPE;	/* no stream, or not one that keeps frames for stills */
+		goto out;
+	}
+	if (isp->still_tag >= 0 && isp->bufs[isp->still_tag].queued) {
+		ret = -EBUSY;	/* an earlier still never came back */
+		goto out;
+	}
+	if (isp->still_tag < 0) {
+		tag = isp_tag_alloc(isp);
+		if (tag < 0) {
+			ret = tag;
+			goto out;
+		}
+		b = &isp->bufs[tag];
+		b->size = PAGE_ALIGN(size);
+		if (!isp_alloc(isp, &isp->heap, b->size, &b->rel)) {
+			b->used = false;
+			ret = -ENOMEM;
+			goto out;
+		}
+		b->plane1 = f->bytesperline * f->height;
+		b->pool = ch * POOLS_PER_CHAN + POOL_STILL;
+		isp->still_tag = tag;
+	}
+	if (!isp->still_set) {
+		u32 crop[5] = { ch, 0, 0, f->width, f->height };
+		u32 out[12] = { ch, f->width, f->height, 0, 0, f->bytesperline, f->bytesperline,
+				0, 0, f->height, 0, f->width };
+
+		ret = isp_cmd_simple(isp, CMD_CH_STILL_CROP, 0x1c, crop, 5, NULL) ?:
+		      isp_cmd_simple(isp, CMD_CH_STILL_CONFIG, 0x38, out, 12, NULL);
+		if (ret)
+			goto out;
+		isp->still_set = true;
+	}
+	isp->still_done = false;
+	reinit_completion(&isp->still_back);
+	idx = isp->still_tag;
+	ret = isp_queue_bufs(isp, &idx, 1);
+	if (ret)
+		goto out;
+	{
+		/* +0xe u16 frames 1, +0x10 u16 which: 2, the newest; the rest as iOS: 0 */
+		u32 now[10] = { ch, 1 << 16, 2 };
+
+		ret = isp_ch_cmd(isp, ch, CMD_CH_AE_BRACKETING, 0x18, (u32[]){ 0xffff, 4, 0 }, 3) ?:
+		      isp_cmd_simple(isp, CMD_CH_TM_CAPTURE, 0x30, now, 10, NULL);
+	}
+	if (ret) {	/* the buffer back, if the firmware will give it */
+		isp_ch_cmd(isp, ch, CMD_CH_POOL_RETURN, 0x10, (u32[]){ POOL_STILL }, 1);
+		goto out;
+	}
+	mutex_unlock(&isp->lock);
+	ret = wait_for_completion_killable_timeout(&isp->still_back, 2 * HZ);
+	mutex_lock(&isp->lock);
+	if (isp->streaming != v || v->stopping || isp->still_tag != (int)idx) {
+		ret = -EPIPE;
+		goto out;
+	}
+	b = &isp->bufs[idx];
+	if (ret <= 0) {
+		if (b->queued)
+			isp_ch_cmd(isp, ch, CMD_CH_POOL_RETURN, 0x10,
+				   (u32[]){ POOL_STILL }, 1);
+		if (!ret)
+			ret = -ETIMEDOUT;
+		goto out;
+	}
+	if (!isp->still_done || b->queued) {
+		ret = -EIO;
+		goto out;
+	}
+
+	/* A page fault in the reader must not block the viewfinder or stream stop. */
+	frame = kvmemdup(isp->win + b->rel, size, GFP_KERNEL);
+	ret = frame ? (ssize_t)size : -ENOMEM;
+out:
+	mutex_unlock(&isp->lock);
+	if (frame) {
+		if (copy_to_user(ubuf, frame, size))
+			ret = -EFAULT;
+		kvfree(frame);
+	}
+	mutex_unlock(&isp->still_lock);
+	return ret;
+}
+
+static int isp_still_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+{
+	struct isp_video *v = video_drvdata(file);
+
+	strscpy(cap->driver, "t8010-isp", sizeof(cap->driver));
+	strscpy(cap->card, v->still_dev.name, sizeof(cap->card));
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(v->isp->dev));
+	return 0;
+}
+
+static int isp_still_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	if (f->index)
+		return -EINVAL;
+	f->pixelformat = V4L2_PIX_FMT_NV12;
+	return 0;
+}
+
+/* one size: the sensor's */
+static int isp_still_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	f->fmt.pix = ((struct isp_video *)video_drvdata(file))->still_fmt;
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops isp_still_ioctl_ops = {
+	.vidioc_querycap = isp_still_querycap,
+	.vidioc_enum_fmt_vid_cap = isp_still_enum_fmt,
+	.vidioc_g_fmt_vid_cap = isp_still_fmt,
+	.vidioc_s_fmt_vid_cap = isp_still_fmt,
+	.vidioc_try_fmt_vid_cap = isp_still_fmt,
+};
+
+static const struct v4l2_file_operations isp_still_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = v4l2_fh_release,
+	.read = isp_still_read,
+	.unlocked_ioctl = video_ioctl2,
+};
+
 static const struct v4l2_file_operations isp_fops = {
 	.owner = THIS_MODULE,
 	.open = v4l2_fh_open,
@@ -4307,6 +4519,45 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 }
 
 /*
+ * A camera's stills node, if it has modes that give stills: after the cameras'
+ * own nodes, which keep their numbers.
+ */
+static int isp_still_register(struct isp_video *v)
+{
+	struct video_device *vdev = &v->still_dev;
+	const struct isp_mode *largest = NULL, *m;
+	unsigned int i, j;
+
+	/* Only fixed-layout channel pools have a known still pool. */
+	if (v->isp->soc->chan_pools)
+		return 0;
+
+	/* The largest size of the sensor preset used for the preview. */
+	for (i = 0; i < v->n_modes; i++) {
+		if (!v->modes[i].stills)
+			continue;
+		for (j = 0; j < v->n_modes; j++) {
+			m = &v->modes[j];
+			if (m->preset == v->modes[i].preset &&
+			    (!largest || m->width * m->height > largest->width * largest->height))
+				largest = m;
+		}
+	}
+	if (!largest)
+		return 0;
+	isp_fill_fmt(largest, V4L2_PIX_FMT_NV12, &v->still_fmt);
+	snprintf(vdev->name, sizeof(vdev->name), "%s stills", v->cam->label);
+	vdev->fops = &isp_still_fops;
+	vdev->ioctl_ops = &isp_still_ioctl_ops;
+	vdev->release = video_device_release_empty;
+	vdev->v4l2_dev = &v->v4l2;
+	vdev->vfl_dir = VFL_DIR_RX;
+	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE;
+	video_set_drvdata(vdev, v);
+	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+}
+
+/*
  * The media graph, for media-controller programs (libmegapixels): each camera
  * is a sensor subdevice ("isp-rear", "isp-tele", "isp-front") linked to its
  * video node.
@@ -4484,6 +4735,8 @@ static void isp_camera_disconnect(struct isp_video *v)
 		media_device_unregister(&v->mdev);
 	if (sd->v4l2_dev)
 		v4l2_device_unregister_subdev(sd);
+	if (video_is_registered(&v->still_dev))
+		video_unregister_device(&v->still_dev);
 	if (video_is_registered(&v->vdev))
 		video_unregister_device(&v->vdev);
 }
@@ -4815,6 +5068,9 @@ static int isp_probe(struct platform_device *pdev)
 	isp->dev = dev;
 	isp->soc = of_device_get_match_data(dev);
 	isp->latest = -1;
+	isp->still_tag = -1;
+	init_completion(&isp->still_back);
+	mutex_init(&isp->still_lock);
 	mutex_init(&isp->lock);
 	mutex_init(&isp->torch_lock);
 	INIT_DELAYED_WORK(&isp->poll, isp_poll_work);
@@ -4971,6 +5227,17 @@ static int isp_probe(struct platform_device *pdev)
 	ret = isp_has_torch(isp) ? led_classdev_register(dev, &isp->torch_led) : 0;
 	if (ret)
 		goto err_cameras;
+	/* Keep the main video nodes working if an optional still node fails. */
+	for (i = 0; i < isp->n_video; i++) {
+		struct isp_video *v = &isp->video[i];
+
+		if (!video_is_registered(&v->vdev))
+			continue;
+		ret = isp_still_register(v);
+		if (ret)
+			dev_warn(dev, "%s: cannot register stills: %pe\n",
+				 v->cam->label, ERR_PTR(ret));
+	}
 	dev_info(dev, "%u power domains, platform %#x; debugfs %s/\n",
 		 isp->pds->num_pds, isp->platform_id, isp->soc->name);
 	for (i = 0; i < isp->n_video; i++)
@@ -5109,6 +5376,8 @@ static const struct isp_mode isp_t8015_rear_modes[] = {
 	{ 3840, 2160, 2, 60, 288, 96, .uhd = true },
 	{ 1920, 1080, 2, 60, 288, 96, .unlisted = true, .unbinned = true },
 	{ 1280, 720, 2, 60, 288, 96, .unlisted = true, .unbinned = true },
+	{ 1600, 1200, 1, 30, 336, 128, .unlisted = true, .unbinned = true, .stills = true },
+	{ 1024, 768, 1, 30, 336, 128, .unlisted = true, .unbinned = true, .stills = true },
 	{ 4032, 3024, 1, 30, 336, 112, true },
 };
 
@@ -5117,6 +5386,8 @@ static const struct isp_mode isp_t8015_front_modes[] = {
 	{ 640, 360, 2, 30, 224, 80 }, { 1600, 1200, 1, 30, 224, 72 },
 	{ 1024, 768, 1, 30, 224, 72 }, { 640, 480, 1, 30, 224, 72 },
 	{ 3840, 2160, 2, 30, 288, 80, .uhd = true },
+	{ 1600, 1200, 3, 30, 256, 88, .unlisted = true, .unbinned = true, .stills = true },
+	{ 1024, 768, 3, 30, 256, 88, .unlisted = true, .unbinned = true, .stills = true },
 	{ 3088, 2320, 3, 30, 256, 72, true },
 };
 
