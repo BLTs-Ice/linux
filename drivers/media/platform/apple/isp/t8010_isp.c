@@ -399,6 +399,7 @@ struct isp_mode {
 	u16 win_mb, raw_mb;
 	bool unlisted;		/* taken when asked for (a size or a rate), not enumerated */
 	bool uhd;		/* 3840x2160: only with the "UHD Video" control */
+	bool unbinned;		/* from the whole sensor: only with "Unbinned Video" */
 	u16 crop_w, crop_h;	/* the preset's size, the crop of the A8's stream setup */
 };
 
@@ -431,6 +432,7 @@ struct isp_video {
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
 	bool uhd;			/* "UHD Video": 3840x2160 offered */
+	bool unbinned;			/* "Unbinned Video": video scaled from the whole sensor */
 	unsigned int zoom_max;		/* the stream's top zoom, percent (isp->lock) */
 	struct list_head pending;	/* queued before the stream started; isp->lock */
 	bool has_ref;			/* holds the firmware: buffers allocated */
@@ -2604,7 +2606,8 @@ static void isp_video_fmt(struct isp_video *v, const struct isp_mode *m, u32 pix
  */
 static bool isp_mode_visible(struct isp_video *v, const struct isp_mode *m)
 {
-	return !m->uhd || READ_ONCE(v->uhd);
+	return (!m->uhd || READ_ONCE(v->uhd)) &&
+	       (!m->unbinned || READ_ONCE(v->unbinned));
 }
 
 static const struct isp_mode *isp_find_mode(struct isp_video *v, u32 w, u32 h)
@@ -2640,9 +2643,13 @@ static const struct isp_mode *isp_mode_for_rate(struct isp_video *v, const struc
 
 		if (c->width != m->width || c->height != m->height || !isp_mode_visible(v, c))
 			continue;
-		if (best->max_fps >= fps ? c->max_fps >= fps && c->max_fps < best->max_fps :
-					   c->max_fps > best->max_fps)
+		if (!isp_mode_visible(v, best))
 			best = c;
+		else if (best->max_fps >= fps ? c->max_fps >= fps && c->max_fps < best->max_fps :
+						c->max_fps > best->max_fps)
+			best = c;
+		else if (c->max_fps == best->max_fps && c->unbinned && !best->unbinned)
+			best = c;	/* asked for with its control */
 	}
 	return best;
 }
@@ -3916,6 +3923,7 @@ static int isp_torch_led_set(struct led_classdev *led, enum led_brightness b)
 /* applied now while streaming, else when the stream starts */
 #define ISP_CID_HIGH_FRAME_RATE	(V4L2_CID_USER_BASE | 0x1f00)
 #define ISP_CID_UHD_VIDEO	(V4L2_CID_USER_BASE | 0x1f01)
+#define ISP_CID_UNBINNED_VIDEO	(V4L2_CID_USER_BASE | 0x1f02)
 
 static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -3930,6 +3938,9 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	case ISP_CID_UHD_VIDEO:
 		WRITE_ONCE(v->uhd, ctrl->val);
+		return 0;
+	case ISP_CID_UNBINNED_VIDEO:
+		WRITE_ONCE(v->unbinned, ctrl->val);
 		return 0;
 	case V4L2_CID_FLASH_LED_MODE:
 		return isp_set_torch(isp, ctrl->val == V4L2_FLASH_LED_MODE_TORCH ?
@@ -4077,6 +4088,18 @@ static const struct v4l2_ctrl_config isp_uhd_ctrl = {
 	.min = 0, .max = 1, .step = 1, .def = 0,
 };
 
+/*
+ * Video scaled from the sensor's whole readout and not from its binned one:
+ * room to zoom (see isp_apply_zoom()), for more noise in the dark.
+ */
+static const struct v4l2_ctrl_config isp_unbinned_ctrl = {
+	.ops = &isp_ctrl_ops,
+	.id = ISP_CID_UNBINNED_VIDEO,
+	.name = "Unbinned Video",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.min = 0, .max = 1, .step = 1, .def = 0,
+};
+
 /* rear camera: rates above 60 fps (slow motion, see isp_rate_cap()) */
 static const struct v4l2_ctrl_config isp_hfr_ctrl = {
 	.ops = &isp_ctrl_ops,
@@ -4146,6 +4169,7 @@ static int isp_video_ctrls(struct isp_video *v)
 	}
 	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
 	if (v->isp->soc->zoom) {
+		v4l2_ctrl_new_custom(&v->ctrls, &isp_unbinned_ctrl, NULL);
 		/* The range depends on the stream, see isp_start_streaming(). */
 		v->zoom = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
 					    V4L2_CID_ZOOM_ABSOLUTE, 100, 100, 1, 100);
@@ -5083,6 +5107,8 @@ static const struct isp_mode isp_t8015_rear_modes[] = {
 	{ 1600, 1200, 8, 60, 192, 48 }, { 1024, 768, 8, 60, 192, 48 },
 	{ 640, 480, 8, 60, 192, 48 }, { 2016, 1512, 8, 60, 192, 48, true },
 	{ 3840, 2160, 2, 60, 288, 96, .uhd = true },
+	{ 1920, 1080, 2, 60, 288, 96, .unlisted = true, .unbinned = true },
+	{ 1280, 720, 2, 60, 288, 96, .unlisted = true, .unbinned = true },
 	{ 4032, 3024, 1, 30, 336, 112, true },
 };
 
