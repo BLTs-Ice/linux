@@ -140,6 +140,8 @@
 #define CMD_CH_RECYCLE_MODE	0x10e	/* CH_BUFFER_RECYCLE_MODE_SET */
 #define CMD_CH_RECYCLE_START	0x10f	/* CH_BUFFER_RECYCLE_START */
 #define CMD_CH_CROP		0x801	/* CH_CROP_SET: x, y, width, height */
+#define CMD_CH_ZOOM_MAX_GET	0x80f	/* +0xc: u16 the scaler's top zoom, 6.10 */
+#define CMD_CH_ZOOM		0x810	/* u16 zoom, 6.10 */
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
 #define CMD_CH_INFO_GET		0x10d
 #define CMD_CH_POOL_CONFIG_GET	0x116	/* CH_BUFFER_POOL_CONFIG_GET */
@@ -337,6 +339,7 @@ struct isp_soc {
 	 * set-files, the metadata's layout, YUYV output
 	 */
 	bool controls;
+	bool zoom;			/* scaler zoom control and range query */
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
@@ -428,11 +431,12 @@ struct isp_video {
 	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
 	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
 	bool uhd;			/* "UHD Video": 3840x2160 offered */
+	unsigned int zoom_max;		/* the stream's top zoom, percent (isp->lock) */
 	struct list_head pending;	/* queued before the stream started; isp->lock */
 	bool has_ref;			/* holds the firmware: buffers allocated */
 	bool af_on;			/* continuous AF running (isp->lock) */
 	struct {			/* the controls as set (isp->lock): what is applied */
-		s32 exp_auto, exp_us, again, ev, awb, wb_temp, lock, focus_auto, focus;
+		s32 exp_auto, exp_us, again, ev, awb, wb_temp, lock, focus_auto, focus, zoom;
 	} set;
 	struct v4l2_ctrl *af_status, *exp_us;
 	struct isp_meta md;		/* the newest frame's, kept after the stream (isp->lock) */
@@ -452,7 +456,7 @@ struct isp_video {
 	struct v4l2_subdev sensor;	/* the camera as a sensor, for media-controller programs */
 	struct media_pad sensor_pad;
 	struct v4l2_ctrl *exp_auto, *exp_abs, *again, *ev_bias, *awb, *wb_temp, *lock3a;
-	struct v4l2_ctrl *focus_auto, *focus_abs, *led_mode, *torch;
+	struct v4l2_ctrl *focus_auto, *focus_abs, *led_mode, *torch, *zoom;
 	bool starting;			/* in start_streaming (isp->lock) */
 	bool stopping;
 	u32 sequence;
@@ -2799,6 +2803,19 @@ static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 	return ret;
 }
 
+/*
+ * Zoom, as iOS sets it (H10ISP's SetZoomFactor): the scaler takes a smaller
+ * middle of the sensor's picture. It only scales down, so the firmware holds
+ * the zoom at the sensor mode's width over the frame's: 1.1 for 1920x1080 of
+ * the binned 2112x1188, 2.2 of the unbinned 4224x2376.
+ */
+static int isp_apply_zoom(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 zoom = min_t(u32, v->set.zoom, v->zoom_max) * 1024 / 100;
+
+	return isp_ch_cmd(isp, v->ch, CMD_CH_ZOOM, 0x10, &zoom, 1);
+}
+
 static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 {
 	int ret = isp_apply_exposure(isp, v);
@@ -2877,6 +2894,7 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 	 */
 	u32 out[12] = { ch, m->width, m->height, 0, yuyv, stride, yuyv ? 0 : stride, 0, 0,
 			m->height, 0, m->width };
+	u32 reply[4];
 	int ret;
 
 	ret = isp_cmd_simple(isp, CMD_CH_CONFIG_SELECT, 0x10, sel, 2, NULL);
@@ -2900,6 +2918,13 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 		ret = isp_apply_controls(isp, v);
 	if (ret)
 		return ret;
+	if (v->zoom) {
+		v->zoom_max = 100;
+		if (!isp_cmd_simple(isp, CMD_CH_ZOOM_MAX_GET, 0x10, &ch, 1, reply))
+			v->zoom_max = max(100U, (reply[3] & 0xffff) * 100 / 1024);
+		if (v->zoom_max > 100 && isp_apply_zoom(isp, v))
+			dev_warn(isp->dev, "channel %u: zoom not taken\n", ch);
+	}
 	return isp_stream_bufs(isp, v);
 }
 
@@ -3526,6 +3551,7 @@ static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct isp_video *v = vb2_get_drv_priv(q);
 	struct t8010_isp *isp = v->isp;
 	struct isp_vb *ivb, *tmp;
+	unsigned int zoom_max;
 	int ret;
 
 	mutex_lock(&isp->lock);
@@ -3559,6 +3585,7 @@ static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
 		return ret;
 	}
 	isp->streaming = v;
+	zoom_max = v->zoom_max;
 	list_for_each_entry_safe(ivb, tmp, &v->pending, list) {
 		unsigned int tag = ivb->tag;
 
@@ -3567,6 +3594,9 @@ static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
 			vb2_buffer_done(&ivb->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 	}
 	mutex_unlock(&isp->lock);
+	/* how far this stream zooms; outside isp->lock, which s_ctrl takes */
+	if (v->zoom && zoom_max)
+		v4l2_ctrl_modify_range(v->zoom, 100, zoom_max, 1, 100);
 	dev_dbg(isp->dev, "%s: streaming %ux%u at %u fps (sensor mode %u)\n", v->vdev.name,
 		v->mode->width, v->mode->height, v->fps, v->mode->preset);
 	return 0;
@@ -3941,6 +3971,9 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_FOCUS_ABSOLUTE:
 		v->set.focus = ctrl->val;
 		break;
+	case V4L2_CID_ZOOM_ABSOLUTE:
+		v->set.zoom = ctrl->val;
+		break;
 	}
 	if (isp->streaming == v && isp->booted) {
 		switch (ctrl->id) {
@@ -3970,6 +4003,9 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		case V4L2_CID_AUTO_FOCUS_START:
 			ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+			break;
+		case V4L2_CID_ZOOM_ABSOLUTE:
+			ret = isp_apply_zoom(isp, v);
 			break;
 		}
 	}
@@ -4109,6 +4145,11 @@ static int isp_video_ctrls(struct isp_video *v)
 		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
 	}
 	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
+	if (v->isp->soc->zoom) {
+		/* The range depends on the stream, see isp_start_streaming(). */
+		v->zoom = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
+					    V4L2_CID_ZOOM_ABSOLUTE, 100, 100, 1, 100);
+	}
 	if (v->ctrls.error)
 		return v->ctrls.error;
 	/* reads give what the auto modes chose; writes still reach s_ctrl */
@@ -4124,6 +4165,7 @@ static int isp_video_ctrls(struct isp_video *v)
 	v->set.exp_us = v->exp_abs->default_value * 100;
 	v->set.again = v->again->default_value;
 	v->set.ev = v->ev_bias->default_value;
+	v->set.zoom = 100;
 	v->set.awb = v->awb->default_value;
 	v->set.wb_temp = v->wb_temp->default_value;
 	v->set.lock = 0;
@@ -5635,6 +5677,7 @@ static const struct isp_soc isp_t8015 = {
 	.cams = isp_t8015_cams,
 	.n_cams = ARRAY_SIZE(isp_t8015_cams),
 	.controls = true,
+	.zoom = true,
 	.torch_max = 255,
 	.torch_no_gpio = true,
 };
